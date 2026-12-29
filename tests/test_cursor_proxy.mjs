@@ -1,27 +1,37 @@
 /**
- * End-to-end automated smoke test for cursor-proxy.mjs + resume-session-preload.cjs
- * wrapping @playwright/mcp 0.0.86 against isolated throwaway headless Chrome instances
- * (never touches the user's live Chrome).
+ * End-to-end automated verification & benchmark suite for `my-chrome` v2.0
+ * (`cursor-proxy.mjs` + `init-page-cursor.cjs` + `snapshot-slim.mjs` + `resume-session-preload.cjs`)
+ * against isolated throwaway headless Chrome instances (never touches the user's live Chrome).
  *
  * Verifies:
- * 1. resume-session-preload.cjs injects `resumeSession=true` into Playwright Extension connect.html URLs.
- * 2. initialize + tools/list exposes `browser_set_group` + all 31 Playwright tools with zero leaked internal IDs.
- * 3. Multi-session routing by `✦ <ShortName>`:
- *    - Conversation A (`browser_set_group({ name: "ECO1104" })`) and Conversation B (`browser_set_group({ name: "Visa" })`)
- *      are isolated into two separate browser sessions;
- *    - Conversation C sharing `"ECO1104"` merges into Conversation A's existing session!
- * 4. Initial `about:blank` placeholder tab is automatically reused on the first `browser_tabs({ action: "new", url })`
- *    so total tabs = 1 (zero leftover blank tabs!).
- * 5. Strict CSP (`default-src 'none'; style-src 'none'`) Closed Shadow DOM blue `Antigravity` cursor glides to
- *    target center, hides during `browser_take_screenshot`, restores afterwards, and disables cleanly when `AGY_CURSOR=0`.
+ * 1. `resume-session-preload.cjs` injects `resumeSession=true` into Playwright Extension `connect.html` URLs.
+ * 2. Zero-side-effect `initialize` + `tools/list` discovery (even with 0 CLI flags & no token) + v2.0 schemas
+ *    (`browser_set_group`, `browser_batch`, and enhanced `browser_snapshot` with `interactive`, `full`, `boxes`).
+ * 3. Single-Process Topology: 0 child `node.exe` or `powershell.exe` OS processes under `cursor-proxy.mjs`
+ *    even with multiple active `✦ <ShortName>` sessions open simultaneously.
+ * 4. Multi-Group Isolation, Same-Topic Merging, & Cross-Conversation FIFO Ticket Queue (`Bug #1`):
+ *    consumes `(tool, canonical_args_sha256)` tickets from `routing.json` so interleaved `activeConversationId`
+ *    changes during user approval waits never misroute a tool call to another conversation's tab group.
+ * 5. Full Initial `about:blank` Lifecycle (`Bug #6`):
+ *    - Case A: Fresh group + `browser_tabs({ action: 'new', url })` -> reuses tab 0 (`1` tab total).
+ *    - Case B: Fresh group + `browser_tabs({ action: 'new' })` without `url` -> reuses tab 0 (`1` tab total).
+ *    - Case C: Fresh group with untouched tab 0 `about:blank` + a 2nd tab created -> auto-closes tab 0 (`1` tab total).
+ * 6. Strict CSP (`default-src 'none'; script-src 'none'; style-src 'none'`) Closed Shadow DOM Blue `Antigravity`
+ *    Cursor: both `locator.evaluate` and `page.evaluate` (no `new Function`/`eval`) glide smoothly, actually
+ *    transition to `visibility: hidden` during `browser_take_screenshot`, and restore visibility afterwards.
+ * 7. `browser_batch` Pipeline + Error Halting + Snapshot Slimming / Incremental Diff / 30 KB Hard Ceiling + Benchmarks.
  */
 
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+
+import { computeTicketHash } from '../plugin/scripts/cursor-proxy.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROXY_PATH = path.resolve(__dirname, '..', 'plugin', 'scripts', 'cursor-proxy.mjs');
@@ -48,46 +58,84 @@ function findChrome() {
   throw new Error('No local Chrome/Edge executable found for isolated headless smoke test');
 }
 
+function readRoutingState(stateDir) {
+  const file = path.join(stateDir, 'routing.json');
+  if (!fs.existsSync(file)) return { conversations: {}, tickets: [] };
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
 function writeActiveConv(stateDir, convId, fallbackName = 'Browse') {
   fs.mkdirSync(stateDir, { recursive: true });
   const file = path.join(stateDir, 'routing.json');
-  let state = { conversations: {} };
-  if (fs.existsSync(file)) {
-    state = JSON.parse(fs.readFileSync(file, 'utf8'));
-  }
-  const prev = state.conversations?.[convId] || {};
+  const state = readRoutingState(stateDir);
+  if (!state.conversations) state.conversations = {};
+  if (!Array.isArray(state.tickets)) state.tickets = [];
+  const prev = state.conversations[convId] || {};
   state.conversations[convId] = { ...prev, fallbackName, updatedAt: Date.now() / 1000 };
   state.activeConversationId = convId;
   state.updatedAt = Date.now() / 1000;
   fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
 }
 
-function startProxyClient(cliPath, chromePath, outDir, stateDir, envOverrides = {}) {
-  const child = spawn(
-    process.execPath,
-    [
-      PROXY_PATH,
-      cliPath,
-      '--headless',
-      '--isolated',
-      '--executable-path',
-      chromePath,
-      '--caps',
-      'vision,pdf',
-      '--snapshot-boxes',
-      '--output-dir',
-      outDir,
-    ],
-    {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        AGY_CURSOR_MS: '130',
-        AGY_MY_CHROME_STATE_DIR: stateDir,
-        ...envOverrides,
-      },
-    }
-  );
+function enqueuePreToolTicket(stateDir, convId, toolName, toolArgs) {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const file = path.join(stateDir, 'routing.json');
+  const state = readRoutingState(stateDir);
+  if (!state.conversations) state.conversations = {};
+  if (!Array.isArray(state.tickets)) state.tickets = [];
+  state.tickets.push({
+    convId,
+    tool: toolName,
+    argsHash: computeTicketHash(toolName, toolArgs),
+    ts: Date.now() / 1000,
+  });
+  fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
+}
+
+function queryChildProcesses(parentPid) {
+  const psCmd =
+    `@(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid}" | ` +
+    `Select-Object Name, ProcessId) | ConvertTo-Json -Compress`;
+  const raw = execFileSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', psCmd],
+    { encoding: 'utf8', timeout: 10_000, windowsHide: true }
+  ).trim();
+  if (!raw) return [];
+  const parsed = JSON.parse(raw);
+  return Array.isArray(parsed) ? parsed : [parsed];
+}
+
+function startProxyClient(cliPath, chromePath, outDir, stateDir, envOverrides = {}, extraArgs = []) {
+  // NOTE: No `--snapshot-boxes` passed by default so v2.0 default box-free slimmed snapshots
+  // and on-demand `browser_snapshot({ boxes: true })` are both genuinely exercised!
+  const args =
+    cliPath === null
+      ? [PROXY_PATH, ...extraArgs]
+      : [
+          PROXY_PATH,
+          cliPath,
+          '--headless',
+          '--isolated',
+          '--executable-path',
+          chromePath,
+          '--caps',
+          'vision,pdf',
+          '--output-dir',
+          outDir,
+          ...extraArgs,
+        ];
+
+  const child = spawn(process.execPath, args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      AGY_CURSOR_MS: '120',
+      AGY_CURSOR_BATCH_MS: '60',
+      AGY_MY_CHROME_STATE_DIR: stateDir,
+      ...envOverrides,
+    },
+  });
 
   let buf = '';
   let nextId = 1;
@@ -118,7 +166,7 @@ function startProxyClient(cliPath, chromePath, outDir, stateDir, envOverrides = 
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`Timeout waiting for ${method} (id=${id})`));
-      }, 25000);
+      }, 25_000);
       pending.set(id, {
         resolve: (msg) => {
           clearTimeout(timer);
@@ -143,14 +191,14 @@ function startProxyClient(cliPath, chromePath, outDir, stateDir, envOverrides = 
     } catch {}
   }
 
-  return { request, notify, close, leakedInternalIds };
+  return { pid: child.pid, request, notify, close, leakedInternalIds };
 }
 
-const makeHtml = (title) => `<!doctype html>
+const makeStrictCspHtml = (title) => `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'none'">
   <title>${title}</title>
 </head>
 <body>
@@ -158,8 +206,89 @@ const makeHtml = (title) => `<!doctype html>
 </body>
 </html>`;
 
+function makeRichFormHtml() {
+  const options = Array.from(
+    { length: 60 },
+    (_, idx) => `<option value="opt${idx + 1}">Country Option ${idx + 1}</option>`
+  ).join('\n');
+  const items = Array.from(
+    { length: 80 },
+    (_, idx) => `<li>Catalog Course Item #${idx + 1} — Introductory Seminar</li>`
+  ).join('\n');
+  const paragraphs = Array.from(
+    { length: 12 },
+    (_, idx) => `<p>Static instructions paragraph ${idx + 1}: Please verify all fields carefully before saving a draft.</p>`
+  ).join('\n');
+
+  return `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>HKU Exchange Application Form</title>
+</head>
+<body>
+  <main>
+    <h1>Yonsei WAY Application</h1>
+    ${paragraphs}
+    <form id="appForm">
+      <label>Full Name <input id="fullName" type="text" aria-label="Full Name"></label>
+      <label>Student ID <input id="studentId" type="text" aria-label="Student ID"></label>
+      <label>Department <input id="dept" type="text" aria-label="Department"></label>
+      <label>Destination Country
+        <select id="country" aria-label="Destination Country">
+          ${options}
+        </select>
+      </label>
+      <div role="radiogroup" aria-label="Processing Tier">
+        <label><input id="tierStandard" type="radio" name="tier" value="standard" aria-label="Standard Tier"> Standard</label>
+        <label><input id="tierExpress" type="radio" name="tier" value="express" aria-label="Express Tier"> Express</label>
+      </div>
+      <button id="saveDraft" type="button">Save Draft</button>
+      <div id="status" role="status">Draft not saved</div>
+    </form>
+    <section aria-label="Course Catalog">
+      <ul>${items}</ul>
+    </section>
+  </main>
+  <script>
+    window.__saveCount = 0;
+    document.getElementById('saveDraft').addEventListener('click', () => {
+      window.__saveCount++;
+      document.getElementById('status').textContent =
+        'Draft saved #' + window.__saveCount + ' for ' + (document.getElementById('fullName').value || 'unknown');
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function makeHuge80KbHtml() {
+  // Build >95 KB of varied structural ARIA roles/headings/links so sibling-run folding alone
+  // does not collapse it below 30 KB, exercising the hard 30,720-byte UTF-8 ceiling directly.
+  const roles = ['article', 'section', 'aside', 'nav'];
+  const blocks = [];
+  for (let i = 1; i <= 420; i++) {
+    const tag = roles[i % roles.length];
+    const filler = `Detailed syllabus module ${i}: econometric regression diagnostics, heteroskedasticity-robust inference, and panel fixed-effects estimation notes (${i * 97}).`;
+    blocks.push(
+      `<${tag} aria-label="Module ${i}"><h2>Heading ${i}: ${filler}</h2><a href="#m${i}">Open Module ${i} Reference Packet</a></${tag}>`
+    );
+  }
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Large 90KB Catalog</title></head><body>${blocks.join('\n')}</body></html>`;
+}
+
+function getResultText(rpcMsg) {
+  return (rpcMsg?.result?.content || []).map((c) => c?.text || '').join('\n');
+}
+
+function countTabLines(tabsText) {
+  return tabsText.split(/\r?\n/).filter((l) => /^-\s+\d+:/.test(l.trim()));
+}
+
 async function run() {
-  // --- Test 0: Verify resume-session-preload.cjs patches connect.html URLs ---
+  const benchmarks = {};
+
+  // --- Test 1: Verify resume-session-preload.cjs patches connect.html URLs ---
   const preloadCheck = spawnSync(
     process.execPath,
     [
@@ -168,11 +297,11 @@ async function run() {
       '-e',
       `
       const cp = require('node:child_process');
-      // Monkey-patch Function.prototype or test spawn interception by passing a harmless echo
-      let capturedArgs = null;
-      const Module = require('node:module');
-      // Verify cp.spawn rewrites connect.html args before spawning node -e ''
-      const proc = cp.spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', 'chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/connect.html?tabGroupTitle=%E2%9C%A6+ECO1104'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      const proc = cp.spawn(
+        process.execPath,
+        ['-e', 'process.stdout.write(process.argv[1])', 'chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/connect.html?tabGroupTitle=%E2%9C%A6+ECO1104'],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
       let out = '';
       proc.stdout.on('data', d => out += d);
       proc.on('close', () => { console.log(out); });
@@ -188,84 +317,231 @@ async function run() {
 
   const cliPath = findCli();
   const chromePath = findChrome();
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-router-test-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-router-v2-test-'));
   const outDir = path.join(tmpRoot, 'out');
   const stateDir = path.join(tmpRoot, 'state');
   fs.mkdirSync(outDir, { recursive: true });
   fs.mkdirSync(stateDir, { recursive: true });
 
+  const hugeHtml = makeHuge80KbHtml();
+  assert.ok(Buffer.byteLength(hugeHtml, 'utf8') > 80 * 1024, 'Raw HTML exceeds 80 KB');
+  const formHtml = makeRichFormHtml();
+
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/huge') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(hugeHtml);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(formHtml);
+  });
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const srvPort = httpServer.address().port;
+  const formUrl = `http://127.0.0.1:${srvPort}/form`;
+  const hugeUrl = `http://127.0.0.1:${srvPort}/huge`;
+
   try {
-    // --- Pass 1: Multi-group isolation, merging, blank-tab reuse, and cursor proxy ---
+    // --- Test 2A: Zero-CLI-Flag Discovery (extension default mode, missing token, 0 Chrome touch) ---
+    const zeroFlagClient = startProxyClient(null, chromePath, outDir, stateDir, {
+      PLAYWRIGHT_MCP_EXTENSION_TOKEN: '',
+    });
+    try {
+      const t0 = performance.now();
+      const zInit = await zeroFlagClient.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'zero-flag-discovery', version: '2.0.0' },
+      });
+      assert.ok(zInit.result, 'Zero-flag initialize succeeded without token or Chrome');
+      zeroFlagClient.notify('notifications/initialized', {});
+      const zList = await zeroFlagClient.request('tools/list', {});
+      benchmarks.discoveryRpcMs = Math.round(performance.now() - t0);
+      assert.ok(Array.isArray(zList.result?.tools) && zList.result.tools.length >= 30);
+      const zChildren = queryChildProcesses(zeroFlagClient.pid);
+      assert.equal(
+        zChildren.length,
+        0,
+        `Discovery must spawn 0 child processes (got: ${JSON.stringify(zChildren)})`
+      );
+    } finally {
+      await zeroFlagClient.close();
+    }
+
+    // --- Main Suite: Headless Isolated Browser Verification ---
     const client = startProxyClient(cliPath, chromePath, outDir, stateDir, { AGY_CURSOR: '1' });
     try {
+      const tInit0 = performance.now();
       const initRes = await client.request('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'router-smoke', version: '1.1.0' },
+        clientInfo: { name: 'router-v2-smoke', version: '2.0.0' },
       });
       assert.ok(initRes.result, 'initialize succeeded');
       client.notify('notifications/initialized', {});
 
+      // --- Test 3: tools/list v2.0 Schema ---
       const listRes = await client.request('tools/list', {});
-      const toolNames = listRes.result.tools.map((t) => t.name);
+      benchmarks.headlessDiscoveryMs = Math.round(performance.now() - tInit0);
+      const tools = listRes.result.tools;
+      const toolNames = tools.map((t) => t.name);
       assert.ok(toolNames.includes('browser_set_group'), 'browser_set_group exposed');
+      assert.ok(toolNames.includes('browser_batch'), 'browser_batch exposed');
       assert.ok(toolNames.includes('browser_click'), 'browser_click exposed');
       assert.ok(toolNames.includes('browser_mouse_click_xy'), 'vision mouse tools exposed');
 
-      // Conversation A -> sets group "ECO1104" -> opens URL via browser_tabs(action="new")
+      const snapSchema = tools.find((t) => t.name === 'browser_snapshot');
+      assert.ok(snapSchema?.inputSchema?.properties?.interactive, 'browser_snapshot exposes interactive');
+      assert.ok(snapSchema?.inputSchema?.properties?.full, 'browser_snapshot exposes full');
+      assert.ok(snapSchema?.inputSchema?.properties?.boxes, 'browser_snapshot exposes boxes');
+
+      // --- Test 4 & 5A: Multi-group isolation, merging, and Case A blank-tab reuse ---
       writeActiveConv(stateDir, 'conv-A', 'ECO1104');
       const setA = await client.request('tools/call', {
         name: 'browser_set_group',
         arguments: { name: '✦ ECO1104' },
       });
-      const setAText = setA.result.content[0].text;
-      assert.match(setAText, /"✦ ECO1104"/, `Formatted group title without double prefix: ${setAText}`);
+      assert.match(getResultText(setA), /"✦ ECO1104"/, 'Formatted group title without double prefix');
 
-      const ecoUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(makeHtml('ECO1104 Lecture 1'));
+      const ecoUrl =
+        'data:text/html;charset=utf-8,' + encodeURIComponent(makeStrictCspHtml('ECO1104 Lecture 1'));
       await client.request('tools/call', {
         name: 'browser_tabs',
         arguments: { action: 'new', url: ecoUrl },
       });
 
-      // Verify initial about:blank was reused (only 1 tab in ECO1104 worker!)
-      const tabsARes = await client.request('tools/call', {
-        name: 'browser_tabs',
-        arguments: { action: 'list' },
-      });
-      const tabsAText = tabsARes.result.content.map((c) => c.text || '').join('\n');
-      const tabLinesA = tabsAText.split(/\r?\n/).filter((l) => /^-\s+\d+:/.test(l.trim()));
-      assert.equal(tabLinesA.length, 1, `Initial about:blank must be reused (got ${tabLinesA.length} tabs):\n${tabsAText}`);
+      const tabsAText = getResultText(
+        await client.request('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      );
+      assert.equal(
+        countTabLines(tabsAText).length,
+        1,
+        `Case A: Initial about:blank must be reused (got:\n${tabsAText})`
+      );
       assert.match(tabsAText, /ECO1104 Lecture 1/, 'ECO1104 page active in group A');
 
-      // Conversation B -> sets group "Visa" -> completely separate worker!
+      // Conversation B -> sets group "Visa" -> isolated session
       writeActiveConv(stateDir, 'conv-B', 'Visa');
       await client.request('tools/call', {
         name: 'browser_set_group',
         arguments: { name: 'Visa' },
       });
-      const visaUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(makeHtml('Korea Visa Portal'));
+      const visaUrl =
+        'data:text/html;charset=utf-8,' + encodeURIComponent(makeStrictCspHtml('Korea Visa Portal'));
       await client.request('tools/call', {
         name: 'browser_tabs',
         arguments: { action: 'new', url: visaUrl },
       });
-      const tabsBRes = await client.request('tools/call', {
-        name: 'browser_tabs',
-        arguments: { action: 'list' },
-      });
-      const tabsBText = tabsBRes.result.content.map((c) => c.text || '').join('\n');
+      const tabsBText = getResultText(
+        await client.request('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      );
       assert.match(tabsBText, /Korea Visa Portal/, 'Visa page active in group B');
-      assert.doesNotMatch(tabsBText, /ECO1104 Lecture 1/, 'Visa group isolated from ECO1104 group');
+      assert.doesNotMatch(tabsBText, /ECO1104 Lecture 1/, 'Visa group isolated from ECO1104');
 
-      // Conversation C -> also works on "ECO1104" -> must MERGE into Conversation A's worker!
+      // --- Test 2B: Single-Process Topology Assertion (with 2 active groups open!) ---
+      const childProcs = queryChildProcesses(client.pid);
+      const childNodeProcs = childProcs.filter((p) => /^node(\.exe)?$/i.test(p.Name || ''));
+      const childPsProcs = childProcs.filter((p) => /^(powershell|pwsh)(\.exe)?$/i.test(p.Name || ''));
+      assert.equal(
+        childNodeProcs.length,
+        0,
+        `Expected 0 child node.exe processes under cursor-proxy.mjs, got: ${JSON.stringify(childProcs)}`
+      );
+      assert.equal(
+        childPsProcs.length,
+        0,
+        `Expected 0 resident powershell processes under cursor-proxy.mjs, got: ${JSON.stringify(childProcs)}`
+      );
+      benchmarks.childNodeProcesses = childNodeProcs.length;
+      benchmarks.totalBrowserChildProcesses = childProcs.length;
+
+      // Conversation C sharing "ECO1104" merges into Conversation A's session
       writeActiveConv(stateDir, 'conv-C', 'ECO1104');
-      const tabsCRes = await client.request('tools/call', {
-        name: 'browser_tabs',
-        arguments: { action: 'list' },
-      });
-      const tabsCText = tabsCRes.result.content.map((c) => c.text || '').join('\n');
-      assert.match(tabsCText, /ECO1104 Lecture 1/, `Same-topic conversation C merged into ✦ ECO1104:\n${tabsCText}`);
+      const tabsCText = getResultText(
+        await client.request('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      );
+      assert.match(tabsCText, /ECO1104 Lecture 1/, 'Same-topic conversation C merged into ✦ ECO1104');
 
-      // Verify Closed Shadow DOM blue Antigravity cursor + screenshot hide/show inside ECO1104 worker
+      // --- Test 4B: Cross-Conversation Ticket Queue (`Bug #1` Race Condition Immunity) ---
+      // Conv A queues a PreToolUse ticket on `✦ ECO1104`, then pauses on an approval prompt while
+      // Conv B becomes `activeConversationId = 'conv-B'` (`✦ Visa`).
+      const ticketEvalArgs = { function: '() => document.title' };
+      enqueuePreToolTicket(stateDir, 'conv-A', 'browser_evaluate', ticketEvalArgs);
+      writeActiveConv(stateDir, 'conv-B', 'Visa'); // Overwrites activeConversationId to conv-B!
+
+      const ticketedRes = await client.request('tools/call', {
+        name: 'browser_evaluate',
+        arguments: ticketEvalArgs,
+      });
+      const ticketedText = getResultText(ticketedRes);
+      assert.match(
+        ticketedText,
+        /ECO1104 Lecture 1/,
+        `Ticket queue must route Conv A's delayed call to ✦ ECO1104 despite activeConversationId=conv-B:\n${ticketedText}`
+      );
+      assert.doesNotMatch(ticketedText, /Korea Visa Portal/);
+      assert.equal(readRoutingState(stateDir).tickets.length, 0, 'Consumed ticket removed from routing.json');
+
+      // Subsequent unticketed call still routes to activeConversationId ('conv-B' -> ✦ Visa)
+      const unticketedText = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_evaluate',
+          arguments: { function: '() => document.title' },
+        })
+      );
+      assert.match(unticketedText, /Korea Visa Portal/, 'Unticketed call falls back to activeConversationId');
+
+      // --- Test 5B & 5C: Remaining Initial `about:blank` Lifecycle Cases ---
+      // Case B: Fresh group (`✦ BlankNoUrl`) + `browser_tabs({ action: 'new' })` WITHOUT url -> 1 tab total
+      writeActiveConv(stateDir, 'conv-blank-b', 'BlankNoUrl');
+      await client.request('tools/call', {
+        name: 'browser_set_group',
+        arguments: { name: 'BlankNoUrl' },
+      });
+      await client.request('tools/call', {
+        name: 'browser_tabs',
+        arguments: { action: 'new' },
+      });
+      const tabsBlankBText = getResultText(
+        await client.request('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      );
+      assert.equal(
+        countTabLines(tabsBlankBText).length,
+        1,
+        `Case B: browser_tabs(new) without url must reuse tab 0 (got:\n${tabsBlankBText})`
+      );
+
+      // Case C: Fresh group (`✦ BlankTwoTabs`) with untouched tab 0 `about:blank` + a 2nd tab opened
+      // while `blankState` is still `'fresh'` -> auto-closes untouched tab 0 `about:blank`!
+      writeActiveConv(stateDir, 'conv-blank-c', 'BlankTwoTabs');
+      await client.request('tools/call', {
+        name: 'browser_set_group',
+        arguments: { name: 'BlankTwoTabs' },
+      });
+      // Open a 2nd tab via window.open while tab 0 remains untouched `[](about:blank)` & blankState === 'fresh'
+      await client.request('tools/call', {
+        name: 'browser_evaluate',
+        arguments: {
+          function: `() => {
+            const w = window.open('about:blank', '_blank');
+            w.document.title = 'Second Active Tab';
+            w.document.body.innerHTML = '<h1>Active Tab Content</h1>';
+            return Boolean(w);
+          }`,
+        },
+      });
+      const tabsBlankCText = getResultText(
+        await client.request('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      );
+      assert.equal(
+        countTabLines(tabsBlankCText).length,
+        1,
+        `Case C: untouched tab 0 about:blank must be auto-closed when 2nd tab exists (got:\n${tabsBlankCText})`
+      );
+      assert.match(tabsBlankCText, /Second Active Tab/, 'Case C kept the active 2nd tab');
+
+      // --- Test 6: Strict CSP (`default-src 'none'; script-src 'none'; style-src 'none'`) Cursor ---
+      writeActiveConv(stateDir, 'conv-A', 'ECO1104');
       await client.request('tools/call', {
         name: 'browser_evaluate',
         arguments: {
@@ -282,53 +558,336 @@ async function run() {
           }`,
         },
       });
-      const snapRes = await client.request('tools/call', { name: 'browser_snapshot', arguments: {} });
-      const snapText = snapRes.result.content.map((c) => c.text || '').join('\n');
-      const refMatch = /button "Run Action".*?\[ref=(e\d+)\]/i.exec(snapText);
-      assert.ok(refMatch, `Expected button ref in snapshot:\n${snapText}`);
 
+      const ecoSnapText = getResultText(
+        await client.request('tools/call', { name: 'browser_snapshot', arguments: {} })
+      );
+      assert.doesNotMatch(ecoSnapText, /\[box=/, 'Default v2.0 snapshot omits [box=...]');
+      const refMatch = /button "Run Action".*?\[ref=(e\d+)\]/i.exec(ecoSnapText);
+      assert.ok(refMatch, `Expected button ref in snapshot:\n${ecoSnapText}`);
+
+      const tClick0 = performance.now();
       await client.request('tools/call', {
         name: 'browser_click',
         arguments: { element: 'Run Action button', target: refMatch[1] },
       });
+      benchmarks.singleCursorClickMs = Math.round(performance.now() - tClick0);
 
-      const stateRes = await client.request('tools/call', {
-        name: 'browser_evaluate',
-        arguments: {
-          function: `() => ({
-            clicks: window.__clicks,
-            hasHost: Boolean(document.querySelector('[data-agy-cursor]')),
-            pos: window.__agyKitCursor ? [window.__agyKitCursor.x, window.__agyKitCursor.y] : null
-          })`,
-        },
+      const cursorStateText = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_evaluate',
+          arguments: {
+            function: `() => {
+              const host = document.querySelector('[data-agy-cursor]');
+              return {
+                clicks: window.__clicks,
+                hasHost: Boolean(host),
+                isClosedShadow: host ? host.shadowRoot === null : false,
+                pos: window.__agyKitCursor ? [window.__agyKitCursor.x, window.__agyKitCursor.y] : null,
+              };
+            }`,
+          },
+        })
+      );
+      assert.match(cursorStateText, /"clicks":\s*1/, 'Click landed on strict-CSP page');
+      assert.match(cursorStateText, /"isClosedShadow":\s*true/, 'Cursor uses Closed Shadow DOM');
+      assert.match(cursorStateText, /240,\s*160/, 'Cursor glided to button center (240, 160)');
+
+      // Exercise no-element `page.evaluate(inPageCursorEvaluate, payload)` directly under `script-src 'none'`:
+      // 1) Coordinate move (`browser_mouse_move_xy`)
+      await client.request('tools/call', {
+        name: 'browser_mouse_move_xy',
+        arguments: { x: 310, y: 225 },
       });
-      const stateText = stateRes.result.content.map((c) => c.text || '').join('\n');
-      assert.match(stateText, /"clicks":\s*1/, 'Click landed');
-      assert.match(stateText, /240,\s*160/, 'Cursor glided to button center (240, 160)');
+      const movedStateText = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_evaluate',
+          arguments: {
+            function: `() => {
+              window.__visLog = [];
+              const host = window.__agyKitCursor?.host;
+              if (host) {
+                new MutationObserver(() => {
+                  window.__visLog.push(host.style.visibility || 'visible');
+                }).observe(host, { attributes: true, attributeFilter: ['style'] });
+              }
+              return window.__agyKitCursor ? [window.__agyKitCursor.x, window.__agyKitCursor.y] : null;
+            }`,
+          },
+        })
+      );
+      assert.match(
+        movedStateText,
+        /310,\s*225/,
+        `No-element page.evaluate cursor move must work under script-src 'none' (no new Function):\n${movedStateText}`
+      );
 
+      // 2) Screenshot hide + restore (`op: 'hide'` -> screenshot -> `op: 'show'`) under `script-src 'none'`
       const shotRes = await client.request('tools/call', {
         name: 'browser_take_screenshot',
         arguments: { scale: 'css' },
       });
       assert.ok(!shotRes.error && !shotRes.result?.isError, 'Screenshot succeeded');
 
-      const afterShot = await client.request('tools/call', {
-        name: 'browser_evaluate',
-        arguments: { function: `() => window.__agyKitCursor?.host.style.visibility` },
-      });
-      assert.doesNotMatch(
-        afterShot.result.content.map((c) => c.text || '').join('\n'),
-        /hidden/,
-        'Cursor restored after screenshot'
+      const afterShotText = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_evaluate',
+          arguments: {
+            function: `() => ({
+              visNow: window.__agyKitCursor?.host.style.visibility || 'visible',
+              visTransitions: window.__visLog || [],
+            })`,
+          },
+        })
       );
+      assert.match(afterShotText, /"visNow":\s*"visible"/, 'Cursor visibility restored after screenshot');
+      assert.match(
+        afterShotText,
+        /"hidden"/,
+        `Cursor must actually hide during screenshot under strict CSP script-src 'none':\n${afterShotText}`
+      );
+
+      // --- Test 7: Snapshot Slimming, On-Demand Boxes, `browser_batch`, Error Halting, Diff & 30 KB Cap ---
+      writeActiveConv(stateDir, 'conv-form', 'YonseiForm');
+      await client.request('tools/call', {
+        name: 'browser_set_group',
+        arguments: { name: 'YonseiForm' },
+      });
+
+      const openFormRes = await client.request('tools/call', {
+        name: 'browser_tabs',
+        arguments: { action: 'new', url: formUrl },
+      });
+      assert.ok(!openFormRes.error && !openFormRes.result?.isError, `Opened formUrl: ${getResultText(openFormRes)}`);
+
+      // 7A. Interactive snapshot filter + repetitive option folding + default box-free
+      const interactiveSnapRes = await client.request('tools/call', {
+        name: 'browser_snapshot',
+        arguments: { interactive: true },
+      });
+      const interactiveSnap = getResultText(interactiveSnapRes);
+      const interactiveBytes = Buffer.byteLength(interactiveSnap, 'utf8');
+      benchmarks.interactiveSnapshotBytes = interactiveBytes;
+
+      assert.doesNotMatch(
+        interactiveSnap,
+        /Static instructions paragraph/,
+        'interactive:true must omit static paragraphs'
+      );
+      assert.match(
+        interactiveSnap,
+        /more option items omitted/,
+        `60 <option> items must be folded:\n${interactiveSnap}`
+      );
+      assert.doesNotMatch(interactiveSnap, /\[box=/, 'Default snapshot omits [box=...]');
+      assert.ok(interactiveBytes < 30_720, `Interactive snapshot well under 30,720 bytes (${interactiveBytes} B)`);
+
+      // 7B. On-demand `boxes: true`
+      const boxedSnap = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_snapshot',
+          arguments: { boxes: true },
+        })
+      );
+      assert.match(boxedSnap, /\[box=\d+/, 'browser_snapshot({ boxes: true }) includes [box=...] on demand');
+
+      // Extract control refs from clean default snapshot (also establishes box-free baseline for formUrl)
+      const fullFormSnap = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_snapshot',
+          arguments: {},
+        })
+      );
+      assert.match(fullFormSnap, /more listitem items omitted/, '80 repetitive <li> items folded');
+
+      const nameRef = /textbox "Full Name".*?\[ref=(e\d+)\]/i.exec(fullFormSnap)?.[1];
+      const idRef = /textbox "Student ID".*?\[ref=(e\d+)\]/i.exec(fullFormSnap)?.[1];
+      const deptRef = /textbox "Department".*?\[ref=(e\d+)\]/i.exec(fullFormSnap)?.[1];
+      const countryRef = /combobox "Destination Country".*?\[ref=(e\d+)\]/i.exec(fullFormSnap)?.[1];
+      const expressRef = /radio "Express Tier".*?\[ref=(e\d+)\]/i.exec(fullFormSnap)?.[1];
+      const saveRef = /button "Save Draft".*?\[ref=(e\d+)\]/i.exec(fullFormSnap)?.[1];
+      assert.ok(
+        nameRef && idRef && deptRef && countryRef && expressRef && saveRef,
+        `Expected all form refs in snapshot:\n${fullFormSnap}`
+      );
+
+      // 7C. 5-step `browser_batch` in 1 single `tools/call` + wall-clock benchmark (< 1200ms!)
+      const tBatch0 = performance.now();
+      const batchRes = await client.request('tools/call', {
+        name: 'browser_batch',
+        arguments: {
+          actions: [
+            {
+              tool: 'browser_fill_form',
+              arguments: {
+                fields: [
+                  { name: 'Full Name', type: 'textbox', target: nameRef, value: 'Freddy Wang' },
+                  { name: 'Student ID', type: 'textbox', target: idRef, value: '3658912' },
+                ],
+              },
+            },
+            {
+              tool: 'browser_type',
+              arguments: { element: 'Department', target: deptRef, text: 'Economics & CS' },
+            },
+            {
+              tool: 'browser_select_option',
+              arguments: { element: 'Destination Country', target: countryRef, values: ['opt42'] },
+            },
+            {
+              tool: 'browser_click',
+              arguments: { element: 'Express Tier radio', target: expressRef },
+            },
+            {
+              tool: 'browser_click',
+              arguments: { element: 'Save Draft button', target: saveRef },
+            },
+          ],
+          snapshot: true,
+        },
+      });
+      const batchElapsedMs = Math.round(performance.now() - tBatch0);
+      benchmarks.fiveStepBatchMs = batchElapsedMs;
+
+      assert.ok(!batchRes.error && !batchRes.result?.isError, `5-step batch succeeded: ${getResultText(batchRes)}`);
+      const batchText = getResultText(batchRes);
+      assert.match(batchText, /### Batch Completed \(5 steps:/);
+      assert.ok(
+        batchElapsedMs < 1200,
+        `Expected 5-step browser_batch < 1200ms, took ${batchElapsedMs}ms`
+      );
+
+      // Verify all 5 steps mutated DOM state accurately
+      const formValuesText = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_evaluate',
+          arguments: {
+            function: `() => ({
+              fullName: document.getElementById('fullName').value,
+              studentId: document.getElementById('studentId').value,
+              dept: document.getElementById('dept').value,
+              country: document.getElementById('country').value,
+              expressChecked: document.getElementById('tierExpress').checked,
+              saveCount: window.__saveCount,
+              status: document.getElementById('status').textContent,
+            })`,
+          },
+        })
+      );
+      assert.match(formValuesText, /"fullName":\s*"Freddy Wang"/);
+      assert.match(formValuesText, /"studentId":\s*"3658912"/);
+      assert.match(formValuesText, /"dept":\s*"Economics & CS"/);
+      assert.match(formValuesText, /"country":\s*"opt42"/);
+      assert.match(formValuesText, /"expressChecked":\s*true/);
+      assert.match(formValuesText, /"saveCount":\s*1/);
+
+      // 7D. Same-URL subsequent action emits `### Snapshot (Incremental Diff`!
+      const sameUrlActionRes = await client.request('tools/call', {
+        name: 'browser_click',
+        arguments: { element: 'Save Draft button', target: saveRef },
+      });
+      const sameUrlActionText = getResultText(sameUrlActionRes);
+      assert.match(
+        sameUrlActionText,
+        /### Snapshot \(Incremental Diff/,
+        `Same-URL subsequent action must emit Incremental Diff:\n${sameUrlActionText}`
+      );
+      benchmarks.incrementalDiffBytes = Buffer.byteLength(sameUrlActionText, 'utf8');
+
+      // 7E. `browser_batch` Error Halting at Step 1 after Step 0 mutates state (Step 2 must NOT run!)
+      const haltRes = await client.request('tools/call', {
+        name: 'browser_batch',
+        arguments: {
+          actions: [
+            {
+              tool: 'browser_fill_form',
+              arguments: {
+                fields: [
+                  { name: 'Department', type: 'textbox', target: deptRef, value: 'Mutated Before Failure' },
+                ],
+              },
+            },
+            {
+              tool: 'browser_click',
+              arguments: { element: 'Nonexistent button', target: 'e99999' },
+            },
+            {
+              tool: 'browser_click',
+              arguments: { element: 'Save Draft button (must not run)', target: saveRef },
+            },
+          ],
+        },
+      });
+      assert.equal(haltRes.result?.isError, true, 'Batch error sets isError: true');
+      const haltText = getResultText(haltRes);
+      assert.match(haltText, /Batch Stopped at Step 1\/2 \(browser_click\)/);
+      assert.match(
+        haltText,
+        /Earlier steps 0\.\.0 \(0:browser_fill_form\) ALREADY EXECUTED/,
+        `Expected completed-steps warning in:\n${haltText}`
+      );
+
+      const postHaltState = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_evaluate',
+          arguments: {
+            function: `() => ({
+              dept: document.getElementById('dept').value,
+              saveCount: window.__saveCount,
+            })`,
+          },
+        })
+      );
+      assert.match(postHaltState, /"dept":\s*"Mutated Before Failure"/, 'Step 0 mutation persisted');
+      assert.match(postHaltState, /"saveCount":\s*2/, 'Step 2 did NOT execute after Step 1 failure');
+
+      // 7F. Fresh-session `browser_batch` where Step 0 initializes session (`browser_tabs(new, url)`)
+      writeActiveConv(stateDir, 'conv-fresh-batch', 'BatchFresh');
+      await client.request('tools/call', {
+        name: 'browser_set_group',
+        arguments: { name: 'BatchFresh' },
+      });
+      const freshBatchRes = await client.request('tools/call', {
+        name: 'browser_batch',
+        arguments: {
+          actions: [
+            { tool: 'browser_tabs', arguments: { action: 'new', url: ecoUrl } },
+            { tool: 'browser_wait_for', arguments: { text: 'Run Action' } },
+          ],
+          snapshot: true,
+        },
+      });
+      assert.ok(!freshBatchRes.error && !freshBatchRes.result?.isError, 'Fresh-session batch succeeded');
+      const freshBatchTabs = getResultText(
+        await client.request('tools/call', { name: 'browser_tabs', arguments: { action: 'list' } })
+      );
+      assert.equal(countTabLines(freshBatchTabs).length, 1, 'Fresh-session batch Step 0 reused about:blank');
+
+      // 7G. Large >80 KB page cleanly capped at <= 30,720 UTF-8 bytes
+      const navHugeRes = await client.request('tools/call', {
+        name: 'browser_navigate',
+        arguments: { url: hugeUrl },
+      });
+      assert.ok(!navHugeRes.error && !navHugeRes.result?.isError, `Opened hugeUrl: ${getResultText(navHugeRes)}`);
+      const navHugeText = getResultText(navHugeRes);
+      const navHugeBytes = Buffer.byteLength(navHugeText, 'utf8');
+      benchmarks.cappedLargePageBytes = navHugeBytes;
+
+      assert.ok(
+        navHugeBytes <= 30_720,
+        `Large page response must be capped <= 30,720 UTF-8 bytes, got ${navHugeBytes} bytes`
+      );
+      assert.match(navHugeText, /Snapshot capped at 30 KB/, 'Clean 30 KB truncation notice appended');
 
       assert.equal(client.leakedInternalIds.length, 0, 'Zero internal RPC IDs leaked');
     } finally {
       await client.close();
     }
 
-    console.log('ALL MULTI-GROUP ROUTER & CURSOR PROXY TESTS PASSED');
+    console.log('BENCHMARKS:', JSON.stringify(benchmarks, null, 2));
+    console.log('ALL MY-CHROME V2.0 ROUTER, BATCH, SLIMMER & STRICT-CSP CURSOR TESTS PASSED');
   } finally {
+    await new Promise((resolve) => httpServer.close(resolve));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }

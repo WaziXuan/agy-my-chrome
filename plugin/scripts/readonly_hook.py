@@ -1,19 +1,26 @@
-"""Per-call read-only MCP approval + Gruper-style short group routing for my-chrome.
+"""Per-call read-only MCP approval + Gruper-style short group routing for my-chrome v2.0.
 
-1. Records the active ``conversationId`` and a compact Gruper-style fallback group
-   label (Course Code > Specific Project Folder > Core Conversation Topic Keyword)
-   into ``%TEMP%\\agy-my-chrome-state\\routing.json`` before every ``my-chrome`` tool
-   call so ``cursor-proxy.mjs`` routes each conversation to its ``✦ <ShortName>``
-   blue Chrome tab group.
-2. Auto-allows documented read-only browser inspection calls and ``browser_set_group``
-   via transient ``permissionOverrides``, without modifying ``config.json``.
+1. Records the active ``conversationId``, a compact Gruper-style fallback group
+   label (Course Code > Specific Project Folder > Core Conversation Topic Keyword),
+   and a FIFO ``(convId, tool, argsHash, ts)`` ticket into
+   ``%TEMP%\\agy-my-chrome-state\\routing.json`` (protected by ``routing.lock``)
+   before every ``my-chrome`` tool call so ``cursor-proxy.mjs`` routes each call to
+   its exact ``✦ <ShortName>`` blue Chrome tab group even across interleaved
+   user-approval waits.
+2. Auto-allows documented read-only browser inspection calls, ``browser_set_group``,
+   and pure read-only ``browser_batch`` calls via transient ``permissionOverrides``,
+   without modifying ``config.json``.
 3. Preserves any explicit ``deny`` or ``ask`` MCP rule configured by the user in
-   global ``config.json`` or matching project settings.
+   global ``config.json`` or matching ``projects/*.json`` settings with isolated
+   per-file parsing and ``deny``-first evaluation.
 """
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import hashlib
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -34,6 +41,18 @@ READONLY_NO_FILENAME_TOOLS = {
     "browser_network_requests",
     "browser_network_request",
 }
+
+DISALLOWED_BATCH_STEP_TOOLS = {
+    "browser_batch",
+    "browser_set_group",
+    "browser_run_code_unsafe",
+}
+
+TICKET_TTL_SECONDS = 900
+MAX_TICKETS = 64
+LOCK_TIMEOUT_SECONDS = 1.5
+LOCK_RETRY_SLEEP_SECONDS = 0.008
+LOCK_STALE_SECONDS = 2.5
 
 # Academic course code pattern (e.g. COMP3278, ECO1104, FINA1310, MATH1853, CCST9015)
 COURSE_CODE_RE = re.compile(r"\b([A-Z]{3,4})\s?-?\s?(\d{4}[A-Z]?)\b", re.IGNORECASE)
@@ -276,6 +295,81 @@ def derive_fallback_short_name(
     return "Browse"
 
 
+def canonical_json(val) -> str:
+    """Serialize a JSON-compatible value canonically, matching cursor-proxy.mjs canonicalJson."""
+    if val is None or isinstance(val, bool):
+        return json.dumps(val)
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isfinite(val) and val.is_integer():
+            return str(int(val))
+        return json.dumps(val) if math.isfinite(val) else "null"
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, (list, tuple)):
+        return "[" + ",".join(canonical_json(x) for x in val) + "]"
+    if isinstance(val, dict):
+        str_map = {str(k): v for k, v in val.items()}
+        keys = sorted(str_map.keys())
+        return (
+            "{"
+            + ",".join(
+                json.dumps(k, ensure_ascii=False) + ":" + canonical_json(str_map[k])
+                for k in keys
+            )
+            + "}"
+        )
+    return json.dumps(val, ensure_ascii=False)
+
+
+def compute_ticket_hash(tool_name: str, tool_args: dict | None) -> str:
+    """Compute 24-hex-char SHA-256 ticket hash matching cursor-proxy.mjs computeTicketHash."""
+    norm_args = tool_args if isinstance(tool_args, dict) else {}
+    payload = f"{tool_name}\n{canonical_json(norm_args)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+@contextlib.contextmanager
+def _routing_lock(sdir: Path):
+    """Acquire atomic sdir/routing.lock matching withRoutingLock in cursor-proxy.mjs."""
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "routing.lock"
+    deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+    lock_fd: int | None = None
+
+    while time.monotonic() < deadline:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(lock_fd, str(os.getpid()).encode("ascii"))
+            except OSError:
+                pass
+            break
+        except OSError:
+            try:
+                st = lock_path.stat()
+                if time.time() - st.st_mtime > LOCK_STALE_SECONDS:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            time.sleep(LOCK_RETRY_SLEEP_SECONDS)
+
+    try:
+        yield
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _record_routing_state(
     payload: dict,
     mcp_tool: str,
@@ -283,55 +377,84 @@ def _record_routing_state(
     state_dir: Path | None = None,
     db_path: Path | None = None,
 ) -> None:
-    """Persist active conversationId and short group name for cursor-proxy.mjs."""
+    """Persist active conversationId, short group name, and FIFO call ticket for cursor-proxy.mjs."""
     try:
         sdir = state_dir if state_dir is not None else _state_dir()
         sdir.mkdir(parents=True, exist_ok=True)
         routing_file = sdir / "routing.json"
-        now = time.time()
-        state: dict = {"conversations": {}}
-        if routing_file.is_file():
-            try:
-                loaded = json.loads(routing_file.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    state = loaded
-            except Exception:
-                pass
-        convs = state.get("conversations")
-        if not isinstance(convs, dict):
-            convs = {}
-
-        # Prune stale entries older than 7 days
-        cutoff = now - 7 * 86400
-        convs = {
-            k: v for k, v in convs.items()
-            if isinstance(v, dict) and float(v.get("updatedAt", 0)) >= cutoff
-        }
-
         conv_id = str(payload.get("conversationId") or "").strip() or "__default__"
-        entry = convs.get(conv_id) if isinstance(convs.get(conv_id), dict) else {}
         fallback_name = derive_fallback_short_name(payload, db_path=db_path)
-        entry["fallbackName"] = fallback_name
-        entry["updatedAt"] = now
+        explicit = (
+            normalize_short_name(mcp_args.get("name"))
+            if mcp_tool == "browser_set_group" and isinstance(mcp_args, dict)
+            else ""
+        )
+        args_hash = compute_ticket_hash(mcp_tool, mcp_args)
 
-        if mcp_tool == "browser_set_group":
-            explicit = normalize_short_name(mcp_args.get("name"))
+        with _routing_lock(sdir):
+            now = time.time()
+            state: dict = {"conversations": {}, "tickets": []}
+            if routing_file.is_file():
+                try:
+                    loaded = json.loads(routing_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        state = loaded
+                except Exception:
+                    pass
+            convs = state.get("conversations")
+            if not isinstance(convs, dict):
+                convs = {}
+
+            # Prune stale conversation entries older than 7 days
+            cutoff = now - 7 * 86400
+            convs = {
+                k: v for k, v in convs.items()
+                if isinstance(v, dict) and float(v.get("updatedAt", 0)) >= cutoff
+            }
+
+            entry = convs.get(conv_id) if isinstance(convs.get(conv_id), dict) else {}
+            entry["fallbackName"] = fallback_name
+            entry["updatedAt"] = now
             if explicit:
                 entry["explicitName"] = explicit
 
-        convs[conv_id] = entry
-        state["activeConversationId"] = conv_id
-        state["updatedAt"] = now
-        state["conversations"] = convs
+            convs[conv_id] = entry
 
-        raw = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        fd, tmp_name = tempfile.mkstemp(dir=sdir, suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-            os.replace(tmp_name, routing_file)
-        finally:
-            Path(tmp_name).unlink(missing_ok=True)
+            # Prune tickets older than 15 minutes (900s), append new FIFO ticket, cap to 64
+            raw_tickets = state.get("tickets")
+            tickets: list[dict] = []
+            if isinstance(raw_tickets, list):
+                for t in raw_tickets:
+                    if not isinstance(t, dict):
+                        continue
+                    try:
+                        ts_val = float(t.get("ts", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if now - ts_val <= TICKET_TTL_SECONDS:
+                        tickets.append(t)
+
+            tickets.append(
+                {
+                    "convId": conv_id,
+                    "tool": mcp_tool,
+                    "argsHash": args_hash,
+                    "ts": now,
+                }
+            )
+            state["tickets"] = tickets[-MAX_TICKETS:]
+            state["activeConversationId"] = conv_id
+            state["updatedAt"] = now
+            state["conversations"] = convs
+
+            raw = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            fd, tmp_name = tempfile.mkstemp(dir=sdir, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                os.replace(tmp_name, routing_file)
+            finally:
+                Path(tmp_name).unlink(missing_ok=True)
     except Exception:
         # Never block a tool call on routing metadata write errors
         pass
@@ -393,50 +516,95 @@ def _match_mcp_rule(rule: str, target_norm: str) -> bool:
     return target_norm == pattern
 
 
-def _explicit_mcp_restriction(server: str, tool_name: str, workspaces, config_root: Path | None = None) -> dict | None:
-    """Honor explicit user/project Deny or Ask rules for mcp(server/tool)."""
+def _explicit_mcp_restriction(
+    server: str,
+    tool_name: str,
+    workspaces,
+    config_root: Path | None = None,
+    mcp_args: dict | None = None,
+) -> dict | None:
+    """Honor explicit user/project Deny or Ask rules for mcp(server/tool) with isolated parsing."""
     root_dir = config_root if config_root is not None else _config_root()
-    cfg_path = root_dir / "config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        if not isinstance(data, dict):
-            return None
-        user_settings = data.get("userSettings")
-        if user_settings is not None and not isinstance(user_settings, dict):
-            return None
-        scopes = [user_settings or {}]
+    scopes: list[dict] = []
+    had_parse_error = False
 
-        workspace_norms = [
-            n for ws in (workspaces or []) if isinstance(ws, str) for n in [_local_norm(ws)] if n
-        ]
-        projects_dir = root_dir / "projects"
-        if projects_dir.is_dir() and workspace_norms:
-            for proj_path in projects_dir.glob("*.json"):
+    cfg_path = root_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                had_parse_error = True
+            else:
+                user_settings = data.get("userSettings")
+                if user_settings is not None and not isinstance(user_settings, dict):
+                    had_parse_error = True
+                elif isinstance(user_settings, dict):
+                    scopes.append(user_settings)
+        except Exception:
+            had_parse_error = True
+
+    workspace_norms = [
+        n for ws in (workspaces or []) if isinstance(ws, str) for n in [_local_norm(ws)] if n
+    ]
+    projects_dir = root_dir / "projects"
+    if projects_dir.is_dir() and workspace_norms:
+        for proj_path in sorted(projects_dir.glob("*.json")):
+            try:
                 project = json.loads(proj_path.read_text(encoding="utf-8-sig"))
                 if not isinstance(project, dict):
+                    had_parse_error = True
                     continue
-                resources = ((project.get("projectResources") or {}).get("resources") or [])
-                if not isinstance(resources, list):
+                proj_res = project.get("projectResources")
+                if proj_res is not None and not isinstance(proj_res, dict):
+                    had_parse_error = True
                     continue
-                uris = [r.get("folderUri", "") for r in resources if isinstance(r, dict)]
+                resources = (proj_res or {}).get("resources")
+                if resources is not None and not isinstance(resources, list):
+                    had_parse_error = True
+                    continue
+                uris = [r.get("folderUri", "") for r in (resources or []) if isinstance(r, dict)]
                 if any(_uri_matches_workspaces(u, workspace_norms) for u in uris):
                     proj_settings = project.get("settings")
+                    if proj_settings is not None and not isinstance(proj_settings, dict):
+                        had_parse_error = True
+                        continue
                     if isinstance(proj_settings, dict):
                         scopes.append(proj_settings)
-    except Exception:
-        return {"decision": "ask", "reason": "my-chrome hook: could not verify config.json MCP rules."}
+            except Exception:
+                had_parse_error = True
 
-    candidates = {f"{server}/{tool_name}".lower(), f"my-chrome/{tool_name}".lower(), f"my-chrome_my-chrome/{tool_name}".lower()}
+    tools_to_check = {tool_name}
+    if tool_name == "browser_batch" and isinstance(mcp_args, dict):
+        actions = mcp_args.get("actions")
+        if isinstance(actions, list):
+            for step in actions:
+                if isinstance(step, dict):
+                    step_tool = step.get("tool")
+                    if isinstance(step_tool, str) and step_tool:
+                        tools_to_check.add(step_tool)
+
+    candidates: set[str] = set()
+    for t in tools_to_check:
+        candidates.add(f"{server}/{t}".lower())
+        candidates.add(f"my-chrome/{t}".lower())
+        candidates.add(f"my-chrome_my-chrome/{t}".lower())
+
+    # 1. Deny always wins across all successfully parsed scopes
     for scope in scopes:
         for rule in _collect_mcp_rules(scope, "deny"):
             if any(_match_mcp_rule(rule, c) for c in candidates):
                 return {"decision": "deny", "reason": "Preserved explicit user MCP deny rule."}
+
+    # 2. Any parse error defers safely to Antigravity's native prompt instead of auto-allowing
+    if had_parse_error:
+        return {}
+
+    # 3. Ask defers to Antigravity's native prompt
     for scope in scopes:
         for rule in _collect_mcp_rules(scope, "ask"):
             if any(_match_mcp_rule(rule, c) for c in candidates):
                 return {}
+
     return None
 
 
@@ -460,13 +628,31 @@ def _extract_mcp_call(call: dict) -> tuple[str, str, dict] | None:
 
 
 def _is_qualifying_readonly(mcp_tool: str, mcp_args: dict) -> bool:
+    if not isinstance(mcp_args, dict):
+        return False
     if mcp_tool == "browser_set_group":
         return True
     if mcp_tool in READONLY_NO_FILENAME_TOOLS:
         filename = mcp_args.get("filename")
-        return filename is None or (isinstance(filename, str) and not filename.strip())
+        return filename is None or (isinstance(filename, str) and filename == "")
     if mcp_tool == "browser_tabs":
         return mcp_args.get("action") == "list"
+    if mcp_tool == "browser_batch":
+        actions = mcp_args.get("actions")
+        if not isinstance(actions, list) or not (1 <= len(actions) <= 20):
+            return False
+        for step in actions:
+            if not isinstance(step, dict):
+                return False
+            step_tool = step.get("tool")
+            if not isinstance(step_tool, str) or step_tool in DISALLOWED_BATCH_STEP_TOOLS:
+                return False
+            step_args = step.get("arguments")
+            if step_args is not None and not isinstance(step_args, dict):
+                return False
+            if not _is_qualifying_readonly(step_tool, step_args if isinstance(step_args, dict) else {}):
+                return False
+        return True
     return False
 
 
@@ -486,13 +672,17 @@ def decide(
         return {}
     server, mcp_tool, mcp_args = extracted
 
-    # Record active conversation -> group mapping before EVERY my-chrome tool call
+    # Record active conversation -> group mapping + FIFO ticket before EVERY my-chrome tool call
     _record_routing_state(payload, mcp_tool, mcp_args, state_dir=state_dir, db_path=db_path)
 
     if not _is_qualifying_readonly(mcp_tool, mcp_args):
         return {}
     restriction = _explicit_mcp_restriction(
-        server, mcp_tool, payload.get("workspacePaths") or [], config_root=config_root
+        server,
+        mcp_tool,
+        payload.get("workspacePaths") or [],
+        config_root=config_root,
+        mcp_args=mcp_args,
     )
     if restriction is not None:
         return restriction
