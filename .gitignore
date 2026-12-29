@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+node_modules/
+token.dpapi
+*.token
+*.bak*
+.DS_Store
+Thumbs.db

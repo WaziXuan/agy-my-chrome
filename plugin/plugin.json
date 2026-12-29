@@ -1,0 +1,16 @@
+{
+  "name": "my-chrome",
+  "displayName": "My Chrome (Playwright)",
+  "version": "1.0.0",
+  "description": "在你的真实 Chrome 中通过 Playwright MCP Bridge 扩展操控网页：保留已登录会话、蓝色 Antigravity 滑动光标、蓝色标签组隔离与只读工具免弹窗。",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "WaziXuan"
+  },
+  "repository": "https://github.com/WaziXuan/agy-my-chrome",
+  "suggestedPrompts": [
+    "用我的 Chrome 查看当前打开的标签页并总结活动页内容",
+    "在我的 Chrome 新建标签页打开 GitHub 查看最近的通知",
+    "检查 my-chrome 的 Playwright 扩展连接与 Token 状态"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "my-chrome": {
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${PLUGIN_ROOT}/scripts/start-mcp.ps1"
+      ]
+    }
+  }
+}
