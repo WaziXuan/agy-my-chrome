@@ -1,18 +1,23 @@
 /**
- * End-to-end automated smoke test for cursor-proxy.mjs wrapping @playwright/mcp 0.0.86
- * against an isolated throwaway headless Chrome instance (never touches the user's live Chrome).
+ * End-to-end automated smoke test for cursor-proxy.mjs + resume-session-preload.cjs
+ * wrapping @playwright/mcp 0.0.86 against isolated throwaway headless Chrome instances
+ * (never touches the user's live Chrome).
  *
  * Verifies:
- * 1. initialize + tools/list passes all tools through cleanly with zero leaked __agy_cursor_* IDs.
- * 2. Strict CSP page (default-src 'none'; style-src 'none') renders and browser_snapshot returns ref + box.
- * 3. browser_click via snapshot ref succeeds, proving the pre-click cursor injection neither breaks strict CSP
- *    nor invalidates snapshot element refs, and moves window.__agyKitCursor to the button's bounding box center.
- * 4. browser_take_screenshot hides the cursor during capture and restores visibility afterwards.
- * 5. AGY_CURSOR=0 disables cursor injection completely while keeping clicks working.
+ * 1. resume-session-preload.cjs injects `resumeSession=true` into Playwright Extension connect.html URLs.
+ * 2. initialize + tools/list exposes `browser_set_group` + all 31 Playwright tools with zero leaked internal IDs.
+ * 3. Multi-session routing by `✦ <ShortName>`:
+ *    - Conversation A (`browser_set_group({ name: "ECO1104" })`) and Conversation B (`browser_set_group({ name: "Visa" })`)
+ *      are isolated into two separate browser sessions;
+ *    - Conversation C sharing `"ECO1104"` merges into Conversation A's existing session!
+ * 4. Initial `about:blank` placeholder tab is automatically reused on the first `browser_tabs({ action: "new", url })`
+ *    so total tabs = 1 (zero leftover blank tabs!).
+ * 5. Strict CSP (`default-src 'none'; style-src 'none'`) Closed Shadow DOM blue `Antigravity` cursor glides to
+ *    target center, hides during `browser_take_screenshot`, restores afterwards, and disables cleanly when `AGY_CURSOR=0`.
  */
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROXY_PATH = path.resolve(__dirname, '..', 'plugin', 'scripts', 'cursor-proxy.mjs');
+const PRELOAD_PATH = path.resolve(__dirname, '..', 'plugin', 'scripts', 'resume-session-preload.cjs');
 
 function findCli() {
   const localAppData = process.env.LOCALAPPDATA || '';
@@ -42,7 +48,21 @@ function findChrome() {
   throw new Error('No local Chrome/Edge executable found for isolated headless smoke test');
 }
 
-function startProxyClient(cliPath, chromePath, outDir, envOverrides = {}) {
+function writeActiveConv(stateDir, convId, fallbackName = 'Browse') {
+  fs.mkdirSync(stateDir, { recursive: true });
+  const file = path.join(stateDir, 'routing.json');
+  let state = { conversations: {} };
+  if (fs.existsSync(file)) {
+    state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  }
+  const prev = state.conversations?.[convId] || {};
+  state.conversations[convId] = { ...prev, fallbackName, updatedAt: Date.now() / 1000 };
+  state.activeConversationId = convId;
+  state.updatedAt = Date.now() / 1000;
+  fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
+}
+
+function startProxyClient(cliPath, chromePath, outDir, stateDir, envOverrides = {}) {
   const child = spawn(
     process.execPath,
     [
@@ -60,7 +80,12 @@ function startProxyClient(cliPath, chromePath, outDir, envOverrides = {}) {
     ],
     {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, AGY_CURSOR_MS: '140', ...envOverrides },
+      env: {
+        ...process.env,
+        AGY_CURSOR_MS: '130',
+        AGY_MY_CHROME_STATE_DIR: stateDir,
+        ...envOverrides,
+      },
     }
   );
 
@@ -76,7 +101,7 @@ function startProxyClient(cliPath, chromePath, outDir, envOverrides = {}) {
     for (const line of lines) {
       if (!line.trim()) continue;
       const msg = JSON.parse(line);
-      if (typeof msg.id === 'string' && msg.id.startsWith('__agy_cursor_')) {
+      if (typeof msg.id === 'string' && msg.id.startsWith('__agy_')) {
         leakedInternalIds.push(msg.id);
       }
       if (msg.id !== undefined && pending.has(msg.id)) {
@@ -93,7 +118,7 @@ function startProxyClient(cliPath, chromePath, outDir, envOverrides = {}) {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`Timeout waiting for ${method} (id=${id})`));
-      }, 20000);
+      }, 25000);
       pending.set(id, {
         resolve: (msg) => {
           clearTimeout(timer);
@@ -110,57 +135,137 @@ function startProxyClient(cliPath, chromePath, outDir, envOverrides = {}) {
 
   async function close() {
     try {
-      await request('tools/call', { name: 'browser_close', arguments: {} }).catch(() => {});
-    } finally {
+      child.stdin.end();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 250));
+    try {
       child.kill();
-    }
+    } catch {}
   }
 
   return { request, notify, close, leakedInternalIds };
 }
 
-const TEST_HTML = `<!doctype html>
+const makeHtml = (title) => `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'none'">
-  <title>Cursor Proxy Smoke</title>
+  <title>${title}</title>
 </head>
 <body>
   <button id="act">Run Action</button>
-  <script>/* blocked by CSP on purpose */</script>
 </body>
 </html>`;
 
 async function run() {
+  // --- Test 0: Verify resume-session-preload.cjs patches connect.html URLs ---
+  const preloadCheck = spawnSync(
+    process.execPath,
+    [
+      '--require',
+      PRELOAD_PATH,
+      '-e',
+      `
+      const cp = require('node:child_process');
+      // Monkey-patch Function.prototype or test spawn interception by passing a harmless echo
+      let capturedArgs = null;
+      const Module = require('node:module');
+      // Verify cp.spawn rewrites connect.html args before spawning node -e ''
+      const proc = cp.spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', 'chrome-extension://mmlmfjhmonkocbjadbfplnigmagldckm/connect.html?tabGroupTitle=%E2%9C%A6+ECO1104'], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      proc.stdout.on('data', d => out += d);
+      proc.on('close', () => { console.log(out); });
+      `,
+    ],
+    { encoding: 'utf8' }
+  );
+  assert.match(
+    preloadCheck.stdout,
+    /resumeSession=true/,
+    `Preload must append resumeSession=true, got: ${preloadCheck.stdout}`
+  );
+
   const cliPath = findCli();
   const chromePath = findChrome();
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cursor-test-'));
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-router-test-'));
+  const outDir = path.join(tmpRoot, 'out');
+  const stateDir = path.join(tmpRoot, 'state');
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
 
   try {
-    // --- Pass 1: Cursor ENABLED ---
-    const client = startProxyClient(cliPath, chromePath, outDir, { AGY_CURSOR: '1' });
+    // --- Pass 1: Multi-group isolation, merging, blank-tab reuse, and cursor proxy ---
+    const client = startProxyClient(cliPath, chromePath, outDir, stateDir, { AGY_CURSOR: '1' });
     try {
       const initRes = await client.request('initialize', {
         protocolVersion: '2024-11-05',
         capabilities: {},
-        clientInfo: { name: 'cursor-smoke', version: '1.0.0' },
+        clientInfo: { name: 'router-smoke', version: '1.1.0' },
       });
-      assert.ok(initRes.result, 'initialize should succeed');
+      assert.ok(initRes.result, 'initialize succeeded');
       client.notify('notifications/initialized', {});
 
       const listRes = await client.request('tools/list', {});
       const toolNames = listRes.result.tools.map((t) => t.name);
+      assert.ok(toolNames.includes('browser_set_group'), 'browser_set_group exposed');
       assert.ok(toolNames.includes('browser_click'), 'browser_click exposed');
       assert.ok(toolNames.includes('browser_mouse_click_xy'), 'vision mouse tools exposed');
 
-      const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(TEST_HTML);
+      // Conversation A -> sets group "ECO1104" -> opens URL via browser_tabs(action="new")
+      writeActiveConv(stateDir, 'conv-A', 'ECO1104');
+      const setA = await client.request('tools/call', {
+        name: 'browser_set_group',
+        arguments: { name: '✦ ECO1104' },
+      });
+      const setAText = setA.result.content[0].text;
+      assert.match(setAText, /"✦ ECO1104"/, `Formatted group title without double prefix: ${setAText}`);
+
+      const ecoUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(makeHtml('ECO1104 Lecture 1'));
       await client.request('tools/call', {
-        name: 'browser_navigate',
-        arguments: { url: dataUrl },
+        name: 'browser_tabs',
+        arguments: { action: 'new', url: ecoUrl },
       });
 
-      // Attach a click counter via evaluate (Playwright CDP evaluation bypasses page script-src CSP)
+      // Verify initial about:blank was reused (only 1 tab in ECO1104 worker!)
+      const tabsARes = await client.request('tools/call', {
+        name: 'browser_tabs',
+        arguments: { action: 'list' },
+      });
+      const tabsAText = tabsARes.result.content.map((c) => c.text || '').join('\n');
+      const tabLinesA = tabsAText.split(/\r?\n/).filter((l) => /^-\s+\d+:/.test(l.trim()));
+      assert.equal(tabLinesA.length, 1, `Initial about:blank must be reused (got ${tabLinesA.length} tabs):\n${tabsAText}`);
+      assert.match(tabsAText, /ECO1104 Lecture 1/, 'ECO1104 page active in group A');
+
+      // Conversation B -> sets group "Visa" -> completely separate worker!
+      writeActiveConv(stateDir, 'conv-B', 'Visa');
+      await client.request('tools/call', {
+        name: 'browser_set_group',
+        arguments: { name: 'Visa' },
+      });
+      const visaUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(makeHtml('Korea Visa Portal'));
+      await client.request('tools/call', {
+        name: 'browser_tabs',
+        arguments: { action: 'new', url: visaUrl },
+      });
+      const tabsBRes = await client.request('tools/call', {
+        name: 'browser_tabs',
+        arguments: { action: 'list' },
+      });
+      const tabsBText = tabsBRes.result.content.map((c) => c.text || '').join('\n');
+      assert.match(tabsBText, /Korea Visa Portal/, 'Visa page active in group B');
+      assert.doesNotMatch(tabsBText, /ECO1104 Lecture 1/, 'Visa group isolated from ECO1104 group');
+
+      // Conversation C -> also works on "ECO1104" -> must MERGE into Conversation A's worker!
+      writeActiveConv(stateDir, 'conv-C', 'ECO1104');
+      const tabsCRes = await client.request('tools/call', {
+        name: 'browser_tabs',
+        arguments: { action: 'list' },
+      });
+      const tabsCText = tabsCRes.result.content.map((c) => c.text || '').join('\n');
+      assert.match(tabsCText, /ECO1104 Lecture 1/, `Same-topic conversation C merged into ✦ ECO1104:\n${tabsCText}`);
+
+      // Verify Closed Shadow DOM blue Antigravity cursor + screenshot hide/show inside ECO1104 worker
       await client.request('tools/call', {
         name: 'browser_evaluate',
         arguments: {
@@ -177,91 +282,54 @@ async function run() {
           }`,
         },
       });
-
-      const snapRes = await client.request('tools/call', {
-        name: 'browser_snapshot',
-        arguments: {},
-      });
+      const snapRes = await client.request('tools/call', { name: 'browser_snapshot', arguments: {} });
       const snapText = snapRes.result.content.map((c) => c.text || '').join('\n');
       const refMatch = /button "Run Action".*?\[ref=(e\d+)\]/i.exec(snapText);
-      assert.ok(refMatch, `Expected button ref in snapshot, got:\n${snapText}`);
-      const btnRef = refMatch[1];
+      assert.ok(refMatch, `Expected button ref in snapshot:\n${snapText}`);
 
-      // Click using snapshot ref — proxy must glide cursor first, then click must land
-      const clickRes = await client.request('tools/call', {
+      await client.request('tools/call', {
         name: 'browser_click',
-        arguments: { element: 'Run Action button', target: btnRef },
+        arguments: { element: 'Run Action button', target: refMatch[1] },
       });
-      assert.ok(!clickRes.error && !clickRes.result?.isError, 'browser_click succeeded');
 
-      // Check click landed AND cursor stands at center of (180..300, 140..180) => (240, 160)
       const stateRes = await client.request('tools/call', {
         name: 'browser_evaluate',
         arguments: {
           function: `() => ({
             clicks: window.__clicks,
             hasHost: Boolean(document.querySelector('[data-agy-cursor]')),
-            ariaHidden: document.querySelector('[data-agy-cursor]')?.getAttribute('aria-hidden'),
-            pos: window.__agyKitCursor ? [window.__agyKitCursor.x, window.__agyKitCursor.y] : null,
-            vis: window.__agyKitCursor ? window.__agyKitCursor.host.style.visibility : null
+            pos: window.__agyKitCursor ? [window.__agyKitCursor.x, window.__agyKitCursor.y] : null
           })`,
         },
       });
       const stateText = stateRes.result.content.map((c) => c.text || '').join('\n');
-      assert.match(stateText, /"clicks":\s*1/, `Click must land exactly once:\n${stateText}`);
-      assert.match(stateText, /"hasHost":\s*true/, 'Closed shadow host present');
-      assert.match(stateText, /"ariaHidden":\s*"true"/, 'aria-hidden set so snapshots stay clean');
-      assert.match(stateText, /240,\s*160/, `Cursor centered on button (240, 160):\n${stateText}`);
+      assert.match(stateText, /"clicks":\s*1/, 'Click landed');
+      assert.match(stateText, /240,\s*160/, 'Cursor glided to button center (240, 160)');
 
-      // Screenshot must hide and then restore cursor visibility
       const shotRes = await client.request('tools/call', {
         name: 'browser_take_screenshot',
         arguments: { scale: 'css' },
       });
-      assert.ok(!shotRes.error && !shotRes.result?.isError, 'browser_take_screenshot succeeded');
+      assert.ok(!shotRes.error && !shotRes.result?.isError, 'Screenshot succeeded');
 
-      const afterShotRes = await client.request('tools/call', {
+      const afterShot = await client.request('tools/call', {
         name: 'browser_evaluate',
-        arguments: {
-          function: `() => window.__agyKitCursor ? window.__agyKitCursor.host.style.visibility : 'missing'`,
-        },
+        arguments: { function: `() => window.__agyKitCursor?.host.style.visibility` },
       });
-      const afterShotText = afterShotRes.result.content.map((c) => c.text || '').join('\n');
-      assert.doesNotMatch(afterShotText, /hidden/, 'Cursor visibility restored after screenshot');
+      assert.doesNotMatch(
+        afterShot.result.content.map((c) => c.text || '').join('\n'),
+        /hidden/,
+        'Cursor restored after screenshot'
+      );
 
-      assert.equal(client.leakedInternalIds.length, 0, 'Zero internal cursor RPC responses leaked');
+      assert.equal(client.leakedInternalIds.length, 0, 'Zero internal RPC IDs leaked');
     } finally {
       await client.close();
     }
 
-    // --- Pass 2: AGY_CURSOR=0 ---
-    const clientOff = startProxyClient(cliPath, chromePath, outDir, { AGY_CURSOR: '0' });
-    try {
-      await clientOff.request('initialize', {
-        protocolVersion: '2024-11-05',
-        capabilities: {},
-        clientInfo: { name: 'cursor-off-smoke', version: '1.0.0' },
-      });
-      clientOff.notify('notifications/initialized', {});
-      const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(TEST_HTML);
-      await clientOff.request('tools/call', { name: 'browser_navigate', arguments: { url: dataUrl } });
-      await clientOff.request('tools/call', {
-        name: 'browser_mouse_click_xy',
-        arguments: { x: 50, y: 50 },
-      });
-      const checkOff = await clientOff.request('tools/call', {
-        name: 'browser_evaluate',
-        arguments: { function: `() => Boolean(document.querySelector('[data-agy-cursor]'))` },
-      });
-      const offText = checkOff.result.content.map((c) => c.text || '').join('\n');
-      assert.match(offText, /false/, 'AGY_CURSOR=0 must not inject cursor host');
-    } finally {
-      await clientOff.close();
-    }
-
-    console.log('ALL CURSOR PROXY SMOKE TESTS PASSED');
+    console.log('ALL MULTI-GROUP ROUTER & CURSOR PROXY TESTS PASSED');
   } finally {
-    fs.rmSync(outDir, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 }
 

@@ -1,8 +1,8 @@
-# Antigravity MCP "my-chrome" launcher:
+﻿# Antigravity MCP "my-chrome" launcher:
 # Shares %LOCALAPPDATA%\hermes-mcp\playwright (token.dpapi + @playwright/mcp) with Hermes Agent
-# when available, or auto-bootstraps via ensure-runtime.ps1 / save-token.ps1, then wraps
-# @playwright/mcp (--extension, blue "Antigravity" tab group, vision+pdf+snapshot-boxes)
-# behind cursor-proxy.mjs. Never writes plaintext tokens to disk or stdout.
+# when available, or auto-bootstraps via ensure-runtime.ps1 / save-token.ps1, then runs
+# cursor-proxy.mjs which multiplexes per-topic "✦ <ShortName>" blue Chrome tab groups
+# (with resumeSession=true orphan adoption and Closed Shadow DOM cursor animation).
 $ErrorActionPreference = 'Stop'
 
 $sharedDir = Join-Path $env:LOCALAPPDATA 'hermes-mcp\playwright'
@@ -26,7 +26,6 @@ if (-not (Test-Path $cli)) {
     exit 1
 }
 
-# Locate or opportunistically harvest DPAPI-encrypted Playwright Extension token
 $tokFile = @(
     (Join-Path $sharedDir 'token.dpapi'),
     (Join-Path $fallbackDir 'token.dpapi'),
@@ -73,7 +72,6 @@ New-Item -ItemType Directory -Force $outDir | Out-Null
 $proxy = Join-Path $PSScriptRoot 'cursor-proxy.mjs'
 & $node $proxy $cli `
     --extension `
-    --session-name Antigravity `
     --session-color blue `
     --caps 'vision,pdf' `
     --snapshot-boxes `
