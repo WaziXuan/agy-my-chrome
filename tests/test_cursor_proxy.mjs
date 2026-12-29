@@ -54,15 +54,19 @@ function findCli() {
 }
 
 function findChrome() {
+  const localAppData = process.env.LOCALAPPDATA || '';
   const candidates = [
+    (process.env.CHROME_PATH || '').trim(),
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    localAppData ? path.join(localAppData, 'Google\\Chrome\\Application\\chrome.exe') : '',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
-  throw new Error('No local Chrome/Edge executable found for isolated headless smoke test');
+  throw new Error('No local Chrome/Edge executable found for isolated headless smoke test (set CHROME_PATH if installed elsewhere)');
 }
 
 function readRoutingState(stateDir) {

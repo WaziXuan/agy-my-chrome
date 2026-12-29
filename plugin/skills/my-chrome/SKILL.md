@@ -65,11 +65,14 @@ description: >-
 
 ### B. 环境变量参考（在安装后插件 `mcp_config.json` 的 `env` 中配置并调用 `RefreshMcpServers`）
 - `AGY_CURSOR`：设为 `"0"` 可关闭页面内的蓝色 `Antigravity` 滑动光标（默认 `"1"`）。
-- `AGY_CURSOR_MS`：单步操作光标滑动时长上限（毫秒，默认 `180`；批处理步由 `AGY_CURSOR_BATCH_MS` 控制，默认 `80`）。
+- `AGY_CURSOR_MS`：单步操作光标滑动时长上限（毫秒，默认 `180`，上限 `1000`）。
+- `AGY_CURSOR_BATCH_MS`：`browser_batch` 批处理单步光标滑动时长上限（毫秒，默认 `80`，上限 `400`）。
 - `AGY_SETTLE_MS`：单步操作后的默认 DOM 稳定等待时长（毫秒，默认 `80`；`browser_batch` 中间步固定 `0ms`）。
+- `AGY_GROUP_PREFIX`：受控 Chrome 标签组标题前缀（默认 `"✦ "`）。
+- `AGY_WORKER_IDLE_MS`：单标签组内存会话闲置自动回收时长（毫秒，默认 `1800000`，即 30 分钟）。
 
 ### C. 多机 Windows 环境安装与更新
-- 在多台 Windows 设备环境的 `agy-my-chrome` 仓库根目录（或云盘同步目录）执行：
+- 在多台 Windows 设备环境（multi-PC Windows environments）的 `agy-my-chrome` 仓库根目录（或云盘同步目录）执行：
   ```powershell
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\install.ps1"
   ```

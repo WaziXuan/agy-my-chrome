@@ -1,8 +1,12 @@
+.bug-hunt/
 __pycache__/
 *.py[cod]
-node_modules/
+*.dpapi
 token.dpapi
 *.token
 *.bak*
+node_modules/
+.venv/
+z3env/
 .DS_Store
 Thumbs.db

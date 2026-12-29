@@ -28,7 +28,7 @@
 ## 3. 页面读取、批量执行、真实鼠标点击与抖动回退
 
 - **快照精简与按需坐标**：
-  - 默认调用 `browser_snapshot` 获取元素 `target`（`v2.0` 默认关闭全量 `[box=...]`、自动折叠重复兄弟节点与长下拉项、限制单次响应 <= 30 KB 并在同页操作后返回增量 Diff，杜绝超长截断导致额外 `read_file` 回合）；仅在版面布局、图表或视觉样式本身重要时才调用 `browser_take_screenshot`（截图时蓝色 `Antigravity` 光标会自动隐藏）。
+  - 默认调用 `browser_snapshot` 获取元素 `target`（`v2.0.1` 默认开启无损 ARIA 结构压实并关闭全量 `[box=...]`、自动折叠重复兄弟节点与长下拉项、限制单次响应 <= 30 KB 并在同页操作后返回基线隔离的增量 Diff，常规页面稳定压入 10 KB 内联阈值）；仅在版面布局、图表或视觉样式本身重要时才调用 `browser_take_screenshot`（截图时蓝色 `Antigravity` 光标会自动隐藏）。
   - 面对大型表单或复杂企业后台（如 SAP SuccessFactors、Workday、Moodle），优先调用 `browser_snapshot({ interactive: true })` 仅提取交互控件与结构地标。
   - **仅在需要 `browser_mouse_click_xy` 坐标点击回退时**，才传 `browser_snapshot({ boxes: true })` 按需获取 `[box=x,y,width,height]`。
 - **多步连贯操作优先合并为 `browser_batch`（单回合完成）**：
