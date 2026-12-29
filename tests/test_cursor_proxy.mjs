@@ -1,9 +1,11 @@
 /**
- * End-to-end automated verification & benchmark suite for `my-chrome` v2.0
+ * End-to-end automated verification & benchmark suite for `my-chrome` v2.0.1
  * (`cursor-proxy.mjs` + `init-page-cursor.cjs` + `snapshot-slim.mjs` + `resume-session-preload.cjs`)
  * against isolated throwaway headless Chrome instances (never touches the user's live Chrome).
  *
  * Verifies:
+ * 0. `v2.0.1` Lossless ARIA YAML Compaction (`compactAriaYamlLines` / `slimSnapshotText`) & `SnapshotDiffTracker`
+ *    scoped (`target`/`depth`) + mode (`full` vs `interactive`) baseline isolation unit invariants.
  * 1. `resume-session-preload.cjs` injects `resumeSession=true` into Playwright Extension `connect.html` URLs.
  * 2. Zero-side-effect `initialize` + `tools/list` discovery (even with 0 CLI flags & no token) + v2.0 schemas
  *    (`browser_set_group`, `browser_batch`, and enhanced `browser_snapshot` with `interactive`, `full`, `boxes`).
@@ -32,6 +34,11 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import { computeTicketHash } from '../plugin/scripts/cursor-proxy.mjs';
+import {
+  compactAriaYamlLines,
+  slimSnapshotText,
+  SnapshotDiffTracker,
+} from '../plugin/scripts/snapshot-slim.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROXY_PATH = path.resolve(__dirname, '..', 'plugin', 'scripts', 'cursor-proxy.mjs');
@@ -287,6 +294,176 @@ function countTabLines(tabsText) {
 
 async function run() {
   const benchmarks = {};
+
+  // --- Test 0A: v2.0.1 Unit Check on slimSnapshotText / compactAriaYamlLines ---
+  {
+    const sampleLearnUsRaw = [
+      '### Page',
+      '- Page URL: https://ys.learnus.org/course/view.php?id=248190',
+      '- Page Title: Macroeconomics I',
+      '### Snapshot',
+      '```yaml',
+      '- generic [ref=e1]:',
+      '  - generic [active]:',
+      '    - list [ref=e2]:',
+      '      - listitem [ref=e3]:',
+      '        - \'link "Slide: Macro" [ref=e5] [cursor=pointer]\':',
+      '          - img "Slide: Macro"',
+      '          - generic: "Slide: Macro"',
+      '          - text: \uF019',
+      '      - listitem [ref=e4]:',
+      '        - \'link "Week 1: Syllabus" [ref=e6] [cursor=pointer]\':',
+      '          - /url: https://ys.learnus.org/mod/ubfile/view.php?id=9911',
+      '          - img "Week 1"',
+      '          - generic [aria-hidden] [ref=e7]: \uE801',
+      '          - generic: "Week 1: Syllabus"',
+      '          - generic: 86.2KB PDF document',
+      '      - listitem [ref=e8]:',
+      '        - link "Anchor Jump" [ref=e9] [cursor=pointer]:',
+      '          - /url: "#"',
+      '          - text: Anchor Jump',
+      '        - generic: Uncovered listitem sibling note',
+      '    - table [ref=e10]:',
+      '      - rowgroup:',
+      '        - row "Topic 1" [ref=e11]:',
+      '          - cell "Topic 1" [ref=e12]:',
+      '            - text: Topic 1',
+      '    - generic [ref=e13] [box=12,34,320,48]:',
+      '      - button "Download All" [ref=e14] [box=20,40,120,32] [cursor=pointer]:',
+      '        - img "Download All" [box=24,44,16,16]',
+      '        - text: Download All',
+      '```',
+    ].join('\n');
+
+    const compacted = slimSnapshotText(sampleLearnUsRaw);
+    assert.doesNotMatch(compacted, /\[cursor=pointer\]/, 'Strips [cursor=pointer]');
+    assert.doesNotMatch(compacted, /[\uE000-\uF8FF]/, 'Strips standalone PUA icon-font lines');
+    assert.doesNotMatch(compacted, /\/url: "#"/, 'Strips - /url: "#"');
+    assert.doesNotMatch(compacted, /generic \[ref=e1\]:/, 'Unwraps empty outer generic [ref=e1]');
+    assert.doesNotMatch(compacted, /generic \[active\]:/, 'Unwraps empty generic [active]');
+    assert.doesNotMatch(compacted, /rowgroup:/, 'Unwraps unlabelled rowgroup passthrough');
+    assert.doesNotMatch(compacted, /listitem \[ref=e3\]:/, 'Unwraps single-link listitem [ref=e3]');
+    assert.doesNotMatch(compacted, /listitem \[ref=e4\]:/, 'Unwraps single-link listitem [ref=e4]');
+    // Single-quoted YAML line with all redundant children removed drops trailing ':' with balanced quotes
+    assert.match(
+      compacted,
+      /^\s*-\s+'link "Slide: Macro" \[ref=e5\]'$/m,
+      `Single-quoted link with redundant img/text children must compact cleanly:\n${compacted}`
+    );
+    assert.doesNotMatch(compacted, /img "Slide: Macro"/, 'Deduplicates redundant img child');
+    // Same-origin URL shortened while uncovered child text (86.2KB PDF document) & balanced quotes preserved
+    assert.match(
+      compacted,
+      /^\s*-\s+'link "Week 1: Syllabus" \[ref=e6\]':$/m,
+      `Single-quoted link retaining non-redundant children keeps balanced quotes + colon:\n${compacted}`
+    );
+    assert.match(
+      compacted,
+      /- \/url: \/mod\/ubfile\/view\.php\?id=9911/,
+      `Shortens same-origin /url: to root-relative path:\n${compacted}`
+    );
+    assert.match(
+      compacted,
+      /- generic: 86\.2KB PDF document/,
+      `Preserves uncovered child text 100%:\n${compacted}`
+    );
+    // Multi-child listitem and uncovered sibling text preserved
+    assert.match(compacted, /listitem \[ref=e8\]:/, 'Multi-child listitem is not unwrapped');
+    assert.match(compacted, /- generic: Uncovered listitem sibling note/, 'Uncovered sibling text preserved');
+    // [box=...] nodes never unwrapped or deduplicated
+    assert.match(
+      compacted,
+      /- generic \[ref=e13\] \[box=12,34,320,48\]:/,
+      `Preserves generic container carrying [box=...]:\n${compacted}`
+    );
+    assert.match(
+      compacted,
+      /- img "Download All" \[box=24,44,16,16\]/,
+      `Preserves child node carrying [box=...]:\n${compacted}`
+    );
+    // Direct compactAriaYamlLines check for cross-origin URL preservation
+    const crossOriginOut = compactAriaYamlLines(
+      [
+        '- link "External PDF" [ref=e20]:',
+        '  - /url: https://cdn.example.org/files/paper.pdf',
+      ],
+      { pageOrigin: 'https://ys.learnus.org' }
+    );
+    assert.ok(
+      crossOriginOut.some((l) => l.includes('- /url: https://cdn.example.org/files/paper.pdf')),
+      'Preserves cross-origin URLs untouched'
+    );
+  }
+
+  // --- Test 0B: v2.0.1 Unit Check on SnapshotDiffTracker Baseline Isolation ---
+  {
+    const tracker = new SnapshotDiffTracker();
+    const buildPageSnap = (statusLine) => {
+      const rows = Array.from(
+        { length: 30 },
+        (_, i) =>
+          `  - link "Lecture ${i + 1} Econometrics Handout Packet (${100 + i}KB PDF)" [ref=e${100 + i}]`
+      );
+      return [
+        '### Page',
+        '- Page URL: https://ys.learnus.org/course/view.php?id=248190',
+        '- Page Title: Econometrics',
+        '### Snapshot',
+        '```yaml',
+        '- main [ref=e1]:',
+        '  - heading "Econometrics Course Files" [level=1] [ref=e2]',
+        '  - paragraph [ref=e3]: Static syllabus notice paragraph with office hours and grading weights.',
+        `  - status [ref=e4]: ${statusLine}`,
+        ...rows,
+        '```',
+      ].join('\n');
+    };
+
+    const fullV1 = buildPageSnap('Ready (0 downloads)');
+    const out1 = tracker.processResultText(fullV1, { forceFull: true });
+    assert.doesNotMatch(out1, /### Snapshot \(Incremental Diff/, 'Initial full snapshot returns full tree');
+
+    // Scoped 5-line `boxes: true` subtree query (`isScoped: true`) must NOT clobber full baseline
+    const scopedFiveLineBoxes = [
+      '### Page',
+      '- Page URL: https://ys.learnus.org/course/view.php?id=248190',
+      '- Page Title: Econometrics',
+      '### Snapshot',
+      '```yaml',
+      '- link "Lecture 1 Econometrics Handout Packet (100KB PDF)" [ref=e100] [box=48,210,420,28]:',
+      '  - /url: https://ys.learnus.org/mod/ubfile/view.php?id=501',
+      '```',
+    ].join('\n');
+    const outScoped = tracker.processResultText(scopedFiveLineBoxes, {
+      forceFull: true,
+      isScoped: true,
+    });
+    assert.match(outScoped, /\[box=48,210,420,28\]/, 'Scoped boxes snapshot preserves [box=...]');
+    assert.doesNotMatch(outScoped, /Incremental Diff/);
+
+    // `interactive: true` query (`interactiveOnly: true`) uses `::interactive` key and must NOT clobber `::full`
+    const outInteractive = tracker.processResultText(fullV1, {
+      forceFull: true,
+      interactiveOnly: true,
+    });
+    assert.match(outInteractive, /interactive filter:/, 'Interactive query omits static nodes');
+    assert.doesNotMatch(outInteractive, /Static syllabus notice paragraph/);
+
+    // Next same-URL action (`forceFull: false, interactiveOnly: false, isScoped: false`) MUST diff against fullV1!
+    const fullV2 = buildPageSnap('Downloading file #1');
+    const outNextAction = tracker.processResultText(fullV2, {
+      forceFull: false,
+      interactiveOnly: false,
+      isScoped: false,
+    });
+    assert.match(
+      outNextAction,
+      /### Snapshot \(Incremental Diff/,
+      `Full baseline must survive scoped+interactive snapshots:\n${outNextAction}`
+    );
+    assert.match(outNextAction, /- - status \[ref=e4\]: Ready \(0 downloads\)/);
+    assert.match(outNextAction, /\+ - status \[ref=e4\]: Downloading file #1/);
+  }
 
   // --- Test 1: Verify resume-session-preload.cjs patches connect.html URLs ---
   const preloadCheck = spawnSync(
@@ -841,6 +1018,101 @@ async function run() {
       assert.match(postHaltState, /"dept":\s*"Mutated Before Failure"/, 'Step 0 mutation persisted');
       assert.match(postHaltState, /"saveCount":\s*2/, 'Step 2 did NOT execute after Step 1 failure');
 
+      // 7E2 (v2.0.1). E2E Baseline Preservation across Scoped `target`+`boxes` AND `interactive: true`
+      // 1) Establish fresh full-page snapshot baseline on `formUrl`
+      const baselineFullSnap = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_snapshot',
+          arguments: { full: true },
+        })
+      );
+      assert.doesNotMatch(baselineFullSnap, /### Snapshot \(Incremental Diff/);
+      const saveBtnRef =
+        /button "Save Draft".*?\[ref=(e\d+)\]/i.exec(baselineFullSnap)?.[1] || saveRef;
+
+      // Ensure Save Draft button is scrolled into viewport so `browser_mouse_click_xy` can click its box
+      await client.request('tools/call', {
+        name: 'browser_evaluate',
+        arguments: {
+          function: `() => {
+            document.getElementById('saveDraft').scrollIntoView({ block: 'center', behavior: 'instant' });
+            return true;
+          }`,
+        },
+      });
+
+      // 2) Scoped subtree lookup: `browser_snapshot({ target: saveBtnRef, boxes: true })` (<= 5 ARIA lines)
+      const scopedBtnSnap = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_snapshot',
+          arguments: { target: saveBtnRef, boxes: true },
+        })
+      );
+      const boxCoords = /\[box=(\d+),(\d+),(\d+),(\d+)\]/.exec(scopedBtnSnap);
+      assert.ok(
+        boxCoords,
+        `Scoped browser_snapshot({ target, boxes: true }) must return [box=x,y,w,h]:\n${scopedBtnSnap}`
+      );
+      assert.doesNotMatch(
+        scopedBtnSnap,
+        /Destination Country/,
+        'Scoped target snapshot must only return the target subtree'
+      );
+
+      // 3) Interactive-only lookup on the same URL: `browser_snapshot({ interactive: true })`
+      const interAfterScopedSnap = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_snapshot',
+          arguments: { interactive: true },
+        })
+      );
+      assert.doesNotMatch(
+        interAfterScopedSnap,
+        /Static instructions paragraph/,
+        'interactive:true omits static paragraphs'
+      );
+
+      // 4) Very next same-URL action (`browser_mouse_click_xy` on the scoped box center) MUST still emit Incremental Diff!
+      const clickX = Number(boxCoords[1]) + Math.round(Number(boxCoords[3]) / 2);
+      const clickY = Number(boxCoords[2]) + Math.round(Number(boxCoords[4]) / 2);
+      const xyAfterScopedRes = await client.request('tools/call', {
+        name: 'browser_mouse_click_xy',
+        arguments: { x: clickX, y: clickY },
+      });
+      const xyAfterScopedText = getResultText(xyAfterScopedRes);
+      assert.match(
+        xyAfterScopedText,
+        /### Snapshot \(Incremental Diff/,
+        `Next same-URL browser_mouse_click_xy after scoped(target+boxes) + interactive:true MUST emit Incremental Diff:\n${xyAfterScopedText}`
+      );
+      assert.match(
+        xyAfterScopedText,
+        /Draft saved #3/,
+        `Incremental diff must reflect Save Draft click #3:\n${xyAfterScopedText}`
+      );
+
+      // 5) Repeat scoped(target+boxes) + interactive:true followed by `browser_click` -> STILL Incremental Diff!
+      await client.request('tools/call', {
+        name: 'browser_snapshot',
+        arguments: { target: saveBtnRef, boxes: true },
+      });
+      await client.request('tools/call', {
+        name: 'browser_snapshot',
+        arguments: { interactive: true },
+      });
+      const clickAfterScopedText = getResultText(
+        await client.request('tools/call', {
+          name: 'browser_click',
+          arguments: { element: 'Save Draft button', target: saveBtnRef },
+        })
+      );
+      assert.match(
+        clickAfterScopedText,
+        /### Snapshot \(Incremental Diff/,
+        `Next same-URL browser_click after scoped(target+boxes) + interactive:true MUST emit Incremental Diff:\n${clickAfterScopedText}`
+      );
+      assert.match(clickAfterScopedText, /Draft saved #4/);
+
       // 7F. Fresh-session `browser_batch` where Step 0 initializes session (`browser_tabs(new, url)`)
       writeActiveConv(stateDir, 'conv-fresh-batch', 'BatchFresh');
       await client.request('tools/call', {
@@ -885,7 +1157,7 @@ async function run() {
     }
 
     console.log('BENCHMARKS:', JSON.stringify(benchmarks, null, 2));
-    console.log('ALL MY-CHROME V2.0 ROUTER, BATCH, SLIMMER & STRICT-CSP CURSOR TESTS PASSED');
+    console.log('ALL MY-CHROME V2.0.1 ROUTER, BATCH, LOSSLESS SLIMMER, DIFF ISOLATION & STRICT-CSP CURSOR TESTS PASSED');
   } finally {
     await new Promise((resolve) => httpServer.close(resolve));
     fs.rmSync(tmpRoot, { recursive: true, force: true });

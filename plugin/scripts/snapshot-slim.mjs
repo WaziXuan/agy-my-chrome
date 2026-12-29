@@ -1,19 +1,23 @@
 /**
- * Snapshot Slimmer & Same-Page Incremental Differ for `my-chrome` v2.0:
+ * Snapshot Slimmer, Lossless ARIA Compactor & Same-Page Incremental Differ (`my-chrome` v2.0.1):
  *
- * Combines lessons from Antigravity's built-in `webview_browser`, Claude in Chrome's
- * `read_page`, and OpenAI Codex's incremental AX diffing:
- * 1. Interactive filtering (`interactiveOnly`): keeps interactive controls + structural
- *    headings/landmarks/dialogs/groups.
- * 2. Repetitive sibling & `<option>` folding: collapses >55 same-indent same-role runs
- *    and >35 `<option>` runs so huge tables/calendars/dropdowns don't flood context.
- * 3. Hard 30 KB (`30,720` UTF-8 bytes) response ceiling on clean newline boundaries,
- *    guaranteeing responses NEVER hit Antigravity's `46,080`-byte spill-to-file cap
- *    (eliminating wasted `read_file` overflow turns).
- * 4. Same-page incremental diffing on action responses when >=70% of lines are unchanged.
+ * 1. Lossless ARIA YAML structural compaction (`compactAriaYamlLines`):
+ *    - Unwraps pure unlabelled `generic` / `rowgroup` passthrough containers (and single-interactive
+ *      `listitem` shells), eliminating cascading indentation bloat while preserving every interactive
+ *      `ref`, `[box=...]`, heading, table cell, and uncovered text node.
+ *    - Deduplicates redundant presentational children (`generic`, `img`, `text`) under named controls
+ *      (`link`, `button`, `heading`, `rowheader`, `columnheader`, `cell`, `tab`, `menuitem`) when their
+ *      text is already covered by the parent's accessible name.
+ *    - Strips CSS noise (` [cursor=pointer]`, `- /url: "#"`, standalone PUA icon-font glyphs) and
+ *      shortens same-origin `- /url: https://host/path` to root-relative `/path`, bringing typical
+ *      11–15 KB LMS/app pages cleanly below Antigravity's 10,240-byte `call_mcp_tool` inline cliff.
+ * 2. Interactive filtering (`interactiveOnly`) & repetitive sibling/`<option>` folding.
+ * 3. Hard 30 KB (`30,720` UTF-8 bytes) newline-aligned ceiling.
+ * 4. Same-page incremental diffing with scoped-query (`target` / `depth`) and mode (`full` vs
+ *    `interactive`) baseline isolation so partial snapshots never clobber full-page diff baselines.
  */
 
-const DEFAULT_MAX_BYTES = 30 * 1024; // 30,720 B (well under AGY's 46,080 B truncation threshold)
+const DEFAULT_MAX_BYTES = 30 * 1024; // 30,720 B
 const MAX_SIBLING_RUN = 55;
 const KEEP_SIBLING_HEAD = 45;
 const KEEP_SIBLING_TAIL = 5;
@@ -58,14 +62,188 @@ const STRUCTURAL_CONTEXT_ROLES = new Set([
   'iframe',
 ]);
 
+const NON_INTERACTIVE_LEAF_ROLES = new Set(['generic', 'text', 'img']);
+const DEDUP_LABEL_ROLES = new Set([
+  'link',
+  'button',
+  'heading',
+  'rowheader',
+  'columnheader',
+  'cell',
+  'tab',
+  'menuitem',
+]);
+
+const PUA_GLYPH_RE = /[\uE000-\uF8FF]/g;
+const PURE_PUA_TEXT_LINE_RE = /^-\s+text:\s*[\uE000-\uF8FF\s/]+$/;
+const ARIA_HIDDEN_PUA_LINE_RE =
+  /^-\s+generic\s+\[aria-hidden\](?:\s+\[ref=[^\]]+\])?:\s*[\uE000-\uF8FF\s]+$/;
+const PURE_PASSTHROUGH_WRAPPER_RE =
+  /^(?:generic|rowgroup)(?:\s+\[(?:active|ref=[^\]]+)\])*:\s*$/;
+const SINGLE_WRAPPER_LISTITEM_RE =
+  /^listitem(?:\s+"[^"]*")?(?:\s+\[ref=[^\]]+\])*:\s*$/;
+const SINGLE_WRAPPER_CHILD_RE =
+  /^(?:')?(?:link|button|treeitem|menuitem|tab)\b/;
+
 function parseAriaLine(line) {
-  const m = /^(\s*)-\s+([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(line);
+  const m = /^(\s*)-\s+(?:')?([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(line);
   if (!m) return null;
   return {
     indent: m[1].length,
     role: m[2].toLowerCase(),
     rest: m[3] || '',
   };
+}
+
+function normalizeLabelForMatch(str) {
+  if (!str) return '';
+  return str
+    .replace(/''/g, "'")
+    .replace(PUA_GLYPH_RE, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function isRedundantPresentationalSubtree(parentLabelNorm, node) {
+  if (node.raw || node.body.includes('[box=') || node.body.startsWith('/url:')) {
+    return false;
+  }
+  const bodyUnquoted =
+    node.body.startsWith("'") && (node.body.endsWith("'") || node.body.endsWith("':"))
+      ? node.body.slice(1, node.body.endsWith("':") ? -2 : -1).replace(/''/g, "'")
+      : node.body;
+
+  const m = /^([a-zA-Z0-9_-]+)(?:\s+"([^"]*)")?(?:\s+\[[^\]]+\])*(?::\s*(.*))?$/.exec(bodyUnquoted);
+  if (!m) return false;
+
+  const role = m[1].toLowerCase();
+  if (!NON_INTERACTIVE_LEAF_ROLES.has(role)) return false;
+
+  for (const gc of node.children) {
+    if (!isRedundantPresentationalSubtree(parentLabelNorm, gc)) {
+      return false;
+    }
+  }
+
+  const qname = m[2] || '';
+  const inlineVal = (m[3] || '').trim().replace(/^"(.*)"$/, '$1');
+  for (const piece of [qname, inlineVal]) {
+    const pNorm = normalizeLabelForMatch(piece);
+    if (pNorm && !parentLabelNorm.includes(pNorm)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function compactAriaYamlLines(lines, { pageOrigin = '' } = {}) {
+  const cleaned = [];
+  const sameOriginPrefix = pageOrigin ? `- /url: ${pageOrigin}/` : '';
+
+  for (const raw of lines) {
+    if (!raw || !raw.trim()) continue;
+    let s = raw.replace(/ \[cursor=pointer\]/g, '');
+    const trimmedLeft = s.trimStart();
+
+    if (PURE_PUA_TEXT_LINE_RE.test(trimmedLeft)) continue;
+    if (ARIA_HIDDEN_PUA_LINE_RE.test(trimmedLeft)) continue;
+    if (trimmedLeft === '- /url: "#"') continue;
+
+    if (sameOriginPrefix && trimmedLeft.startsWith(sameOriginPrefix)) {
+      const leadLen = s.length - trimmedLeft.length;
+      const relUrl = trimmedLeft.slice(`- /url: ${pageOrigin}`.length);
+      s = ' '.repeat(leadLen) + `- /url: ${relUrl}`;
+    }
+    cleaned.push(s);
+  }
+
+  const root = { indent: -2, body: 'ROOT', children: [], raw: false };
+  const stack = [root];
+
+  for (const ln of cleaned) {
+    const leadMatch = /^(\s*)/.exec(ln);
+    const ind = leadMatch ? leadMatch[1].length : 0;
+    const body = ln.slice(ind);
+    if (!body.startsWith('- ')) {
+      stack[stack.length - 1].children.push({ indent: ind, body, children: [], raw: true });
+      continue;
+    }
+    while (stack.length > 1 && stack[stack.length - 1].indent >= ind) {
+      stack.pop();
+    }
+    const node = { indent: ind, body: body.slice(2), children: [], raw: false };
+    stack[stack.length - 1].children.push(node);
+    stack.push(node);
+  }
+
+  function transform(node) {
+    const nextChildren = [];
+    for (const c of node.children) {
+      nextChildren.push(...transform(c));
+    }
+    node.children = nextChildren;
+
+    // Deduplicate presentational leaves already covered by parent's accessible label
+    const mLbl = /^(?:')?([a-zA-Z0-9_-]+)\s+"([^"]+)"/.exec(node.body);
+    if (mLbl && DEDUP_LABEL_ROLES.has(mLbl[1].toLowerCase()) && node.children.length > 0) {
+      const lblNorm = normalizeLabelForMatch(mLbl[2]);
+      if (lblNorm) {
+        node.children = node.children.filter(
+          (c) => !isRedundantPresentationalSubtree(lblNorm, c)
+        );
+        if (node.children.length === 0 && node.body.endsWith(':')) {
+          node.body = node.body.slice(0, -1);
+        }
+      }
+    }
+
+    // Unwrap pure unlabelled generic/rowgroup passthrough containers (never unwrap [box=...])
+    if (
+      !node.raw &&
+      node.children.length > 0 &&
+      !node.body.includes('[box=') &&
+      PURE_PASSTHROUGH_WRAPPER_RE.test(node.body)
+    ) {
+      return node.children;
+    }
+
+    // Unwrap single-child listitem shell around a single interactive link/button/treeitem/tab
+    if (
+      !node.raw &&
+      node.children.length === 1 &&
+      !node.body.includes('[box=') &&
+      SINGLE_WRAPPER_LISTITEM_RE.test(node.body) &&
+      !node.children[0].raw &&
+      SINGLE_WRAPPER_CHILD_RE.test(node.children[0].body)
+    ) {
+      return node.children;
+    }
+
+    return [node];
+  }
+
+  const topNodes = [];
+  for (const c of root.children) {
+    topNodes.push(...transform(c));
+  }
+
+  const out = [];
+  function emit(nodes, depth) {
+    const pad = '  '.repeat(depth);
+    for (const n of nodes) {
+      if (n.raw) {
+        out.push(`${pad}${n.body}`);
+      } else {
+        out.push(`${pad}- ${n.body}`);
+        if (n.children.length > 0) {
+          emit(n.children, depth + 1);
+        }
+      }
+    }
+  }
+  emit(topNodes, 0);
+  return out;
 }
 
 function foldRepetitiveRuns(lines) {
@@ -79,8 +257,6 @@ function foldRepetitiveRuns(lines) {
       continue;
     }
 
-    // Collect contiguous block of items starting at `info.indent` with the same `info.role`
-    // (including each item's deeper-indented child lines)
     const items = [];
     let cursor = i;
     while (cursor < lines.length) {
@@ -111,7 +287,6 @@ function foldRepetitiveRuns(lines) {
       const keptIndices = new Set();
       for (let k = 0; k < Math.min(headCount, items.length); k++) keptIndices.add(k);
       for (let k = Math.max(0, items.length - tailCount); k < items.length; k++) keptIndices.add(k);
-      // Always preserve selected/checked/expanded items in the middle
       for (let k = 0; k < items.length; k++) {
         if (keptIndices.has(k)) continue;
         const joined = items[k].join(' ');
@@ -158,7 +333,7 @@ function filterInteractiveLines(lines) {
       if (line.trim()) out.push(line);
       continue;
     }
-    const hasRef = /\[ref=e\d+\]/.test(line);
+    const hasRef = /\[ref=[a-zA-Z0-9_-]+\]/.test(line);
     if (
       INTERACTIVE_ROLES.has(info.role) ||
       STRUCTURAL_CONTEXT_ROLES.has(info.role) ||
@@ -183,14 +358,28 @@ export function truncateUtf8Cleanly(text, maxBytes = DEFAULT_MAX_BYTES) {
 
   const notice =
     '\n... [Snapshot capped at 30 KB to prevent context overflow; pass `target` / `depth` / `interactive: true` on browser_snapshot or search with browser_find]';
-  const budget = Math.max(1024, maxBytes - Buffer.byteLength(notice, 'utf8'));
+  const budget = Math.max(512, maxBytes - Buffer.byteLength(notice, 'utf8'));
 
   const lines = text.split('\n');
   const kept = [];
   let used = 0;
   for (const ln of lines) {
-    const b = Buffer.byteLength(ln, 'utf8') + 1;
-    if (used + b > budget) break;
+    const b = Buffer.byteLength(ln, 'utf8') + (kept.length > 0 ? 1 : 0);
+    if (used + b > budget) {
+      // If even the first single line exceeds budget, slice safely on UTF-8 codepoint boundary
+      if (kept.length === 0) {
+        let acc = '';
+        let accBytes = 0;
+        for (const ch of ln) {
+          const cb = Buffer.byteLength(ch, 'utf8');
+          if (accBytes + cb > budget) break;
+          acc += ch;
+          accBytes += cb;
+        }
+        kept.push(acc);
+      }
+      break;
+    }
     kept.push(ln);
     used += b;
   }
@@ -228,6 +417,18 @@ export function extractPageUrl(rawText) {
   return m ? m[1].trim() : '';
 }
 
+export function extractPageOrigin(rawText) {
+  const u = extractPageUrl(rawText);
+  if (!u) return '';
+  try {
+    const parsed = new URL(u);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {}
+  return '';
+}
+
 export function slimSnapshotText(rawText, opts = {}) {
   if (typeof rawText !== 'string' || !rawText) return rawText;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -238,7 +439,6 @@ export function slimSnapshotText(rawText, opts = {}) {
     return truncateUtf8Cleanly(rawText, maxBytes);
   }
 
-  // Strip fenced ```yaml wrapper if present, process lines, re-wrap cleanly
   const rawLines = snapshotBody.split('\n');
   let fenceStart = '';
   let fenceEnd = '';
@@ -256,10 +456,13 @@ export function slimSnapshotText(rawText, opts = {}) {
     }
   }
 
-  // Trim overly long single-line text values (> 260 chars) inside ARIA lines
-  let processed = inner.map((ln) => {
+  const pageOrigin = extractPageOrigin(prefix);
+  let processed = compactAriaYamlLines(inner, { pageOrigin });
+
+  // Trim overly long single-line text values (> 320 chars) inside ARIA lines
+  processed = processed.map((ln) => {
     if (ln.length > 320) {
-      const refTail = /(\s*\[ref=e\d+\].*)$/.exec(ln);
+      const refTail = /(\s*\[ref=[a-zA-Z0-9_-]+\].*)$/.exec(ln);
       if (refTail && refTail[1].length < 100) {
         return ln.slice(0, 240) + '…" ' + refTail[1].trimStart();
       }
@@ -280,60 +483,74 @@ export function slimSnapshotText(rawText, opts = {}) {
     ...(fenceEnd ? [fenceEnd] : []),
   ].join('\n');
 
-  const combined =
-    prefix + rebuiltSnap + (suffix ? '\n' + suffix : '');
+  const combined = prefix + rebuiltSnap + (suffix ? '\n' + suffix : '');
   return truncateUtf8Cleanly(combined, maxBytes);
 }
 
 export class SnapshotDiffTracker {
   constructor() {
-    this._byUrl = new Map(); // url -> string[]
+    this._byKey = new Map(); // `${url}::${mode}` -> string[]
     this._lastUrl = '';
   }
 
   reset() {
-    this._byUrl.clear();
+    this._byKey.clear();
     this._lastUrl = '';
   }
 
   /**
    * Process a tool result's text content:
-   * - First runs `slimSnapshotText`.
-   * - If `forceFull` is true (e.g. explicit `browser_snapshot`) or URL changed or
-   *   snapshot body is small (< 2,200 bytes), stores baseline and returns full slimmed text.
-   * - Otherwise, if >= 70% of snapshot lines match the previous baseline for this URL,
-   *   emits a compact incremental diff.
+   * - Runs `slimSnapshotText` (lossless ARIA compaction + folding + 30 KB cap).
+   * - If `isScoped` is true (e.g. `browser_snapshot({ target, boxes: true })` or `depth`),
+   *   returns the slimmed subtree WITHOUT overwriting `_byKey` or `_lastUrl`, preserving
+   *   the full-page diff baseline for subsequent actions on the same URL.
+   * - Separates `full` vs `interactive` baselines by key (`${url}::${mode}`) so an
+   *   `interactive: true` query never clobbers a full-page action baseline.
    */
-  processResultText(rawText, { forceFull = false, interactiveOnly = false, maxBytes = DEFAULT_MAX_BYTES } = {}) {
+  processResultText(
+    rawText,
+    {
+      forceFull = false,
+      interactiveOnly = false,
+      isScoped = false,
+      maxBytes = DEFAULT_MAX_BYTES,
+    } = {}
+  ) {
     const slimmed = slimSnapshotText(rawText, { interactiveOnly, maxBytes });
+    if (isScoped) {
+      return slimmed;
+    }
+
     const { prefix, snapshotHeader, snapshotBody, suffix } = splitSections(slimmed);
     if (!snapshotHeader || !snapshotBody.trim()) {
       return slimmed;
     }
 
     const url = extractPageUrl(prefix) || '__unknown__';
+    const mode = interactiveOnly ? 'interactive' : 'full';
+    const cacheKey = `${url}::${mode}`;
+
     const currLines = snapshotBody
       .split('\n')
       .map((l) => l.trimEnd())
       .filter((l) => l && !l.trim().startsWith('```'));
 
-    const prevLines = this._byUrl.get(url);
+    const prevLines = this._byKey.get(cacheKey);
     const sameUrl = url === this._lastUrl && url !== '__unknown__';
     this._lastUrl = url;
-    this._byUrl.set(url, currLines);
+    this._byKey.set(cacheKey, currLines);
 
-    // Keep at most 8 URLs cached per session
-    if (this._byUrl.size > 8) {
-      const oldest = this._byUrl.keys().next().value;
-      this._byUrl.delete(oldest);
+    if (this._byKey.size > 12) {
+      const oldest = this._byKey.keys().next().value;
+      this._byKey.delete(oldest);
     }
 
     if (
       forceFull ||
       !sameUrl ||
       !prevLines ||
-      prevLines.length < 25 ||
-      Buffer.byteLength(snapshotBody, 'utf8') < 2200
+      prevLines.length < 20 ||
+      Buffer.byteLength(snapshotBody, 'utf8') < 1800
     ) {
       return slimmed;
     }

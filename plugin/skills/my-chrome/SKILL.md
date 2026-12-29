@@ -1,19 +1,21 @@
 ---
 name: my-chrome
 description: >-
-  Manage, initialize, and troubleshoot the my-chrome v2.0 Playwright MCP Bridge
+  Manage, initialize, and troubleshoot the my-chrome v2.0.1 Playwright MCP Bridge
   integration in Antigravity (single-process "✦ <ShortName>" blue tab-group
-  multiplexing & ticket-queued routing, token.dpapi setup/rotation, browser_batch,
-  30 KB slimmed/diffed snapshots, in-process Antigravity cursor settings, layout-jitter
-  mouse click workarounds, and cross-PC installation). Use when my-chrome fails to
-  connect to Chrome, needs token setup, or when troubleshooting Playwright MCP tools.
+  multiplexing & ticket-queued routing, token.dpapi setup/rotation, browser_batch
+  form & multi-file download batching, lossless ARIA YAML compaction under 10 KB
+  inline threshold with baseline-isolated incremental diffs, in-process Antigravity
+  cursor settings, layout-jitter mouse click workarounds, and cross-PC installation).
+  Use when my-chrome fails to connect to Chrome, needs token setup, or when
+  troubleshooting Playwright MCP tools.
 ---
 
-# My Chrome v2.0 (Playwright MCP Bridge) 运维与排障指南
+# My Chrome v2.0.1 (Playwright MCP Bridge) 运维与排障指南
 
-本技能用于初始化、维护和排查 `my-chrome` `v2.0.0` 插件（通过 Chrome 里的 **Playwright MCP Bridge** 扩展 `mmlmfjhmonkocbjadbfplnigmagldckm` 操控用户真实 Chrome）。
+本技能用于初始化、维护和排查 `my-chrome` `v2.0.1` 插件（通过 Chrome 里的 **Playwright MCP Bridge** 扩展 `mmlmfjhmonkocbjadbfplnigmagldckm` 操控用户真实 Chrome）。
 
-## 1. `v2.0.0` 组件架构速查
+## 1. `v2.0.1` 组件架构速查
 
 - **底层共享运行时**：优先复用 `%LOCALAPPDATA%\hermes-mcp\playwright`（与 Hermes Agent 共用同一份 `@playwright/mcp@0.0.86` 和 DPAPI 加密的 `token.dpapi`，仅当前 Windows 账户可解密；无 Hermes 的机器自动回退至 `%LOCALAPPDATA%\agy-mcp\playwright`）。
 - **单进程内存多路复用（1 个 `node.exe`，0 常驻 `powershell.exe` / 子 worker）**：
@@ -24,12 +26,14 @@ description: >-
 - **跨会话精确票据路由（`routing.json` + `routing.lock`）与空白占位页生命周期**：
   - `scripts/readonly_hook.py` 在 `PreToolUse` 阶段通过文件锁 `%TEMP%\agy-my-chrome-state\routing.lock` 向 `routing.json` 写入 `(tool, argsHash)` FIFO 票据（及「课程号 > 具体项目目录名 > 会话标题核心词」兜底短名）；`cursor-proxy.mjs` 按精确票据消费绑定会话，即使多对话并发卡在用户审批弹窗数分钟也绝不串组。
   - 新建组的初始 `about:blank` 占位页会被完整接管：单空白页下首次 `browser_tabs(action="new", url=...)` 自动改写复用；若组内已有其他标签页（如用户手动拖入标签页），残留的空白 `tab 0` 会被自动关闭。
-- **`browser_batch` + 进程内零等待光标 + 30 KB 快照瘦身/增量 Diff**：
-  - **`browser_batch`**：单回合串行执行最多 20 步动作，中间步 `0ms` settle 且免中间快照；遇到首个报错或 JS 模态弹窗（`Modal state`）立即停在 `failed_index` 并返回末尾快照。
+- **`browser_batch` + 进程内零等待光标 + 无损 ARIA 结构压实/基线隔离 Diff**：
+  - **`browser_batch`（多步表单与多文件批量下载）**：单回合串行执行最多 20 步动作（连续填写控件、**同页批量点击多个课件/附件下载链接**等），中间步 `0ms` settle 且免中间快照；遇到首个报错或 JS 模态弹窗（`Modal state`）立即停在 `failed_index` 并返回末尾快照。
   - **进程内光标驱动（`scripts/init-page-cursor.cjs`）**：直接在 Playwright `Page` / `Locator` 对象上驱动 Closed Shadow DOM 蓝色 **`Antigravity`** 滑动指针与点击波纹（单步 `<=180ms`、批处理 `<=80ms`、后台隐藏页 `0ms`，截图时自动隐藏），不经过额外 `browser_evaluate` MCP 往返，不吞下载与控制台事件。
-  - **30 KB 快照瘦身与同页增量 Diff（`scripts/snapshot-slim.mjs`）**：默认关闭全局 `[box=...]`（支持 `browser_snapshot({ boxes: true })` 按需输出坐标），自动折叠超长重复兄弟节点与 `<option>` 列表，支持 `interactive: true` 仅提取交互控件与结构地标，同页 >=70% 行未变时自动返回增量 Diff（`full: true` 可强制全量），并施加 30 KB（`30,720` B）硬上限，彻底避免触发 Antigravity `46,080` 字节落盘截断与额外 `read_file` 回合。
+  - **无损 ARIA 结构压实与基线隔离增量 Diff（`scripts/snapshot-slim.mjs`）**：
+    - `compactAriaYamlLines` 默认无损压实 ARIA YAML：展开无标签空 `generic`/`rowgroup` 透传容器与单交互子项 `listitem` 包装壳、去重父控件无障碍名称已包含的冗余子节点回显、剥离 `[cursor=pointer]` / `- /url: "#"` / 独立 PUA 图标噪点，并将同源 `- /url:` 缩短为根相对路径，使典型 11–15 KB LMS/应用页面压入 Antigravity `10,240` 字节 `call_mcp_tool` 内联阈值以内（配合超长重复兄弟/`<option>` 折叠与 30 KB 硬上限，保留全部 `ref`、`[box=...]` 与未覆盖文本）。
+    - `SnapshotDiffTracker` 隔离局部查询（`target` / `depth`）与模式（`full` vs `interactive`，按 `${url}::${mode}` 分桶）：调用局部 `browser_snapshot({ target, boxes: true })` 查坐标或 `interactive: true` 提取控件时绝不覆盖全页基线，后续同 URL 操作在 >=70% 行未变时仍稳定返回增量 Diff（`full: true` 可强制全量）。
 - **只读免弹窗钩子**：`hooks.json` -> `scripts/readonly_hook.py` 对 `browser_set_group`、无 `filename` 落盘的只读观察工具（`browser_snapshot`、`browser_find`、`browser_take_screenshot`、`browser_console_messages`、`browser_network_requests`、`browser_network_request`）及 `browser_tabs(action="list")` 自动附加当次 `permissionOverrides`，同时完整保留用户在 `config.json` 中显式设置的 `Ask` / `Deny`。
-- **LevelDB 56-bit Sequence 感知的 `save-token.ps1`**：同时解析 Chrome Extension Local Settings 中 LevelDB `.log` WriteBatch 与前缀压缩 `.ldb` SSTable `InternalKey` 的 56-bit 序列号及删除墓碑（Deletion Tombstone），确保扩展轮换 Token 后永远提取序列号最新的有效记录。
+- **LevelDB 56-bit Sequence 感知的 `save-token.ps1` 与 Z3 形式化验证**：同时解析 Chrome Extension Local Settings 中 LevelDB `.log` WriteBatch 与前缀压缩 `.ldb` SSTable `InternalKey` 的 56-bit 序列号及删除墓碑（Deletion Tombstone），确保扩展轮换 Token 后永远提取序列号最新的有效记录；核心压实保真、基线隔离、UTF-8 截断、票据路由与序号解析不变量由 `tests/verify_z3_invariants.py` 提供 Z3 形式化证明。
 
 ## 2. 首次授权或轮换扩展 Token（`token.dpapi`）
 
@@ -41,7 +45,7 @@ description: >-
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME\.gemini\config\plugins\my-chrome\scripts\save-token.ps1"
    ```
-   看到 `saved (profile=..., length=43, target=...)` 即成功（`v2.0` 单进程服务检测到 `token.dpapi` 更新会自动热重读；若首次启动失败也可执行下方热刷新）。
+   看到 `saved (profile=..., length=43, target=...)` 即成功（`v2.0.1` 单进程服务检测到 `token.dpapi` 更新会自动热重读；若首次启动失败也可执行下方热刷新）。
 4. 热刷新运行中的 Antigravity MCP 服务：
    ```powershell
    $addr = if ($env:ANTIGRAVITY_LS_ADDRESS) { $env:ANTIGRAVITY_LS_ADDRESS } else { 'localhost:5387' }
@@ -55,8 +59,9 @@ description: >-
 
 ## 3. 常见问题与环境变量调优
 
-### A. `browser_click` 在 Moodle / LearnUs / SAP 等动态页面卡住超时
-- 调用 `browser_snapshot({ boxes: true })` 按需获取目标元素的 `[box=x,y,width,height]`，取中心坐标 `(x + width/2, y + height/2)` 改调 `browser_mouse_click_xy` 执行真实鼠标坐标点击。
+### A. `browser_click` 在 Moodle / LearnUs / SAP 等动态页面卡住超时（及多文件批量下载）
+- 调用局部 `browser_snapshot({ target: "<ref>", boxes: true })`（或全页 `boxes: true`）按需获取目标元素的 `[box=x,y,width,height]`（局部 `target` 查询不会覆盖全页增量 Diff 基线），取中心坐标 `(x + width/2, y + height/2)` 改调 `browser_mouse_click_xy` 执行真实鼠标坐标点击。
+- 同页需要下载多个课件或附件时，拿齐各链接 `target`（或中心坐标）后直接合并进单次 `browser_batch` 批量点击触发下载，随后在本机下载目录核对落地文件。
 
 ### B. 环境变量参考（在安装后插件 `mcp_config.json` 的 `env` 中配置并调用 `RefreshMcpServers`）
 - `AGY_CURSOR`：设为 `"0"` 可关闭页面内的蓝色 `Antigravity` 滑动光标（默认 `"1"`）。

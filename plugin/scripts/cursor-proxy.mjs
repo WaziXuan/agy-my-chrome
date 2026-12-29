@@ -417,7 +417,7 @@ const SET_GROUP_TOOL_SCHEMA = {
 const BATCH_TOOL_SCHEMA = {
   name: 'browser_batch',
   description:
-    'Execute multiple sequential browser actions (up to 20 steps: browser_click, browser_type, browser_fill_form, browser_select_option, browser_press_key, browser_hover, browser_mouse_click_xy, browser_mouse_wheel, browser_wait_for, browser_navigate, browser_tabs) in ONE single turn with 0ms intermediate settle and zero intermediate snapshots, halting immediately on the first error or modal dialog and returning one slimmed snapshot at the end. Prefer this over 1-action-per-turn loops when filling multi-part forms, selecting dropdowns/radios, or stepping through known UI elements. Never include irreversible final Submit/Delete clicks without prior user confirmation.',
+    'Execute multiple sequential browser actions (up to 20 steps: browser_click, browser_type, browser_fill_form, browser_select_option, browser_press_key, browser_hover, browser_mouse_click_xy, browser_mouse_wheel, browser_wait_for, browser_navigate, browser_tabs) in ONE single turn with 0ms intermediate settle and zero intermediate snapshots, halting immediately on the first error or modal dialog and returning one slimmed snapshot at the end. Prefer this over 1-action-per-turn loops when filling multi-part forms, selecting dropdowns/radios, clicking multiple file/resource download links on the same page, or stepping through known UI elements. Never include irreversible final Submit/Delete clicks without prior user confirmation.',
   inputSchema: {
     $schema: 'https://json-schema.org/draft/2020-12/schema',
     type: 'object',
@@ -784,7 +784,7 @@ let clientFraming = 'newline';
 let clientInitParams = {
   protocolVersion: '2024-11-05',
   capabilities: {},
-  clientInfo: { name: 'antigravity-my-chrome', version: '2.0.0' },
+  clientInfo: { name: 'antigravity-my-chrome', version: '2.0.1' },
 };
 let cachedInitializeResult = null;
 let cachedToolsList = null;
@@ -1191,7 +1191,11 @@ function slimToolCallResponse(session, toolName, toolArgs, rpcMsg, { interactive
   }
   const isExplicitSnapshot = toolName === 'browser_snapshot';
   const wantInteractive = interactiveOnly || Boolean(isExplicitSnapshot && toolArgs?.interactive);
-  const wantFull = forceFull || Boolean(isExplicitSnapshot && (toolArgs?.full ?? true));
+  const isScoped = Boolean(
+    isExplicitSnapshot &&
+      (toolArgs?.target || (toolArgs?.depth !== undefined && toolArgs?.depth !== null))
+  );
+  const wantFull = forceFull || isScoped || Boolean(isExplicitSnapshot && (toolArgs?.full ?? true));
 
   const newContent = rpcMsg.result.content.map((item) => {
     if (item?.type !== 'text' || typeof item.text !== 'string') return item;
@@ -1201,6 +1205,7 @@ function slimToolCallResponse(session, toolName, toolArgs, rpcMsg, { interactive
       text: session.diffTracker.processResultText(inlinedText, {
         forceFull: wantFull,
         interactiveOnly: wantInteractive,
+        isScoped,
       }),
     };
   });
