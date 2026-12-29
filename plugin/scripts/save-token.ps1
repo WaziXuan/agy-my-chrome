@@ -27,7 +27,11 @@ Get-ChildItem $ud -Directory -Filter 'Profile *' -ErrorAction SilentlyContinue |
 }
 
 $enc = [Text.Encoding]::GetEncoding(28591)  # 1:1 raw byte mapping
-$pattern = [regex]::Escape("_chrome-extension://$extId") + '\x00\x01auth-token(?:.{0,8}?)\x01([A-Za-z0-9_\-]{16,128})'
+# In LevelDB .ldb SSTables, shared key prefixes ("_chrome-extension://m...") are prefix-compressed away,
+# and 8-12 bytes of InternalKey sequence/type + Snappy literal framing sit before the \x01 value tag.
+# Match the unique 16-char tail of the extension ID so both live .log and compacted .ldb files match.
+$extTail = $extId.Substring(16)
+$pattern = [regex]::Escape($extTail) + '\x00\x01auth-token[\s\S]{0,16}?\x01([A-Za-z0-9_\-]{32,128})'
 
 $found = $null
 $foundProf = $null
@@ -37,7 +41,7 @@ foreach ($prof in $candidates) {
     if (-not (Test-Path $src)) { continue }
     $files = Get-ChildItem $src -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -in '.log', '.ldb' } |
-        Sort-Object LastWriteTime
+        Sort-Object LastWriteTime, Name
     foreach ($f in $files) {
         $bytes = $null
         try {
