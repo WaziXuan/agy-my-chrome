@@ -1,8 +1,8 @@
 {
   "name": "my-chrome",
   "displayName": "My Chrome (Playwright)",
-  "version": "2.0.1",
-  "description": "单进程多路复用操控你的真实 Chrome：按「✦ <短名>」蓝色标签组分桶隔离与灰组接管、browser_batch 多步极速批处理、30 KB 智能瘦身/增量 Diff 快照、蓝色 Antigravity 光标与只读免弹窗。",
+  "version": "2.0.2",
+  "description": "单进程多路复用操控你的真实 Chrome：按「✦ <短名>」蓝色标签组分桶隔离与掉勾自动 resync 恢复、隐藏标签自动激活、browser_batch 多步批处理、30 KB 智能瘦身/增量 Diff 快照、蓝色 Antigravity 光标与只读免弹窗。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "WaziXuan"

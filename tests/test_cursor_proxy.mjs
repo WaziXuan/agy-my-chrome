@@ -33,7 +33,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
-import { computeTicketHash } from '../plugin/scripts/cursor-proxy.mjs';
+import {
+  computeTicketHash,
+  parseStructuredTabLines,
+  pickBestTabMatch,
+} from '../plugin/scripts/cursor-proxy.mjs';
 import {
   compactAriaYamlLines,
   slimSnapshotText,
@@ -469,6 +473,59 @@ async function run() {
     assert.match(outNextAction, /\+ - status \[ref=e4\]: Downloading file #1/);
   }
 
+  // --- Test 0C: v2.0.2 Unit Check on parseStructuredTabLines & pickBestTabMatch ---
+  {
+    const parsed = parseStructuredTabLines({
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: [
+              '### Open tabs',
+              '- 0: [](about:blank)',
+              '- 1: [Second Active Tab](about:blank)',
+              '- 2: (current) [Gmail](https://mail.google.com/mail/u/0/#inbox)',
+              '- 3: [Apply Form](https://coa.example.gov/coa-frontend/overseas-foreign-china/apply)',
+            ].join('\n'),
+          },
+        ],
+      },
+    });
+    assert.equal(parsed.length, 4);
+    assert.equal(parsed[0].isUntouchedBlank, true, 'Empty-titled about:blank is untouched placeholder');
+    assert.equal(parsed[1].isUntouchedBlank, false, 'Titled about:blank (Test 5C) is NOT untouched placeholder');
+    assert.equal(parsed[2].isCurrent, true);
+    assert.equal(parsed[3].url, 'https://coa.example.gov/coa-frontend/overseas-foreign-china/apply');
+
+    // Tier 1 exact match
+    assert.equal(
+      pickBestTabMatch(parsed, 'https://mail.google.com/mail/u/0/#inbox')?.index,
+      2,
+      'Exact URL match wins'
+    );
+    // Tier 2 parent-prefix match (/apply/verify?locale=en -> /apply)
+    assert.equal(
+      pickBestTabMatch(
+        parsed,
+        'https://coa.example.gov/coa-frontend/overseas-foreign-china/apply/verify?clientLocale=en'
+      )?.index,
+      3,
+      'Same-origin parent-prefix match restores /apply over Gmail'
+    );
+    // Tier 3 same-origin fallback
+    assert.equal(
+      pickBestTabMatch(parsed, 'https://mail.google.com/settings/general')?.index,
+      2,
+      'Same-origin fallback matches Gmail'
+    );
+    // Unmatched origin returns null (and never selects titled about:blank)
+    assert.equal(
+      pickBestTabMatch(parsed, 'https://unrelated.example.net/page'),
+      null,
+      'Unmatched origin returns null'
+    );
+  }
+
   // --- Test 1: Verify resume-session-preload.cjs patches connect.html URLs ---
   const preloadCheck = spawnSync(
     process.execPath,
@@ -512,6 +569,27 @@ async function run() {
     if (req.url === '/huge') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(hugeHtml);
+      return;
+    }
+    if (req.url?.startsWith('/gmail')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Gmail Mock Inbox</title></head><body><h1>Inbox</h1><button id="refresh">Refresh</button></body></html>'
+      );
+      return;
+    }
+    if (req.url?.startsWith('/apply/verify')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Apply Verify</title></head><body><h1>Verify Email</h1><a href="/apply">Proceed</a></body></html>'
+      );
+      return;
+    }
+    if (req.url?.startsWith('/apply')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        '<!doctype html><html><head><meta charset="utf-8"><title>Application Form</title></head><body><h1>Permit Form</h1><button id="applyBtn" type="button">Save Step</button><div id="applyStatus">0</div><script>window.__applyClicks=0;document.getElementById("applyBtn").addEventListener("click",()=>{window.__applyClicks++;document.getElementById("applyStatus").textContent=String(window.__applyClicks);});</script></body></html>'
+      );
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -575,6 +653,13 @@ async function run() {
       assert.ok(snapSchema?.inputSchema?.properties?.interactive, 'browser_snapshot exposes interactive');
       assert.ok(snapSchema?.inputSchema?.properties?.full, 'browser_snapshot exposes full');
       assert.ok(snapSchema?.inputSchema?.properties?.boxes, 'browser_snapshot exposes boxes');
+
+      const tabsSchema = tools.find((t) => t.name === 'browser_tabs');
+      assert.ok(
+        Array.isArray(tabsSchema?.inputSchema?.properties?.action?.enum) &&
+          tabsSchema.inputSchema.properties.action.enum.includes('resync'),
+        'browser_tabs exposes action="resync"'
+      );
 
       // --- Test 4 & 5A: Multi-group isolation, merging, and Case A blank-tab reuse ---
       writeActiveConv(stateDir, 'conv-A', 'ECO1104');
@@ -1160,8 +1245,303 @@ async function run() {
       await client.close();
     }
 
+    // --- Test 8 (v2.0.2): E2E CDP Resync, Stray Blank Cleanup, Cooldown & Hidden-Tab Activation ---
+    {
+      const cdpProfileDir = path.join(tmpRoot, 'cdp-chrome-profile');
+      fs.mkdirSync(cdpProfileDir, { recursive: true });
+      const chromeProc = spawn(
+        chromePath,
+        [
+          '--headless=new',
+          '--remote-debugging-port=0',
+          `--user-data-dir=${cdpProfileDir}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-gpu',
+          'about:blank',
+        ],
+        { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+      );
+
+      let cdpPort = null;
+      let cdpClient = null;
+      try {
+        cdpPort = await new Promise((resolve, reject) => {
+          let errBuf = '';
+          const timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for headless Chrome DevTools port. stderr=${errBuf}`)),
+            15_000
+          );
+          chromeProc.stderr.on('data', (chunk) => {
+            errBuf += chunk.toString('utf8');
+            const m = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(errBuf);
+            if (m) {
+              clearTimeout(timer);
+              resolve(Number.parseInt(m[1], 10));
+            }
+          });
+          chromeProc.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`Headless Chrome exited early (code=${code}). stderr=${errBuf}`));
+          });
+        });
+
+        const cdpEndpoint = `http://127.0.0.1:${cdpPort}`;
+        const cdpHttpJson = async (urlPath, method = 'GET') => {
+          const resp = await fetch(`${cdpEndpoint}${urlPath}`, { method });
+          const text = await resp.text();
+          try {
+            return JSON.parse(text);
+          } catch {
+            return text;
+          }
+        };
+
+        // Ensure /json/version responds
+        const ver = await cdpHttpJson('/json/version');
+        assert.ok(ver?.webSocketDebuggerUrl, 'Headless Chrome CDP endpoint ready');
+
+        const cdpStateDir = path.join(tmpRoot, 'cdp-state');
+        fs.mkdirSync(cdpStateDir, { recursive: true });
+        cdpClient = (() => {
+          const child = spawn(
+            process.execPath,
+            [
+              PROXY_PATH,
+              cliPath,
+              '--cdp-endpoint',
+              cdpEndpoint,
+              '--caps',
+              'vision,pdf',
+              '--output-dir',
+              outDir,
+            ],
+            {
+              stdio: ['pipe', 'pipe', 'pipe'],
+              env: {
+                ...process.env,
+                AGY_CURSOR: '1',
+                AGY_CURSOR_MS: '60',
+                AGY_CURSOR_BATCH_MS: '40',
+                AGY_RESYNC_COOLDOWN_MS: '2000',
+                AGY_RESYNC_SETTLE_MS: '80',
+                AGY_AUTO_ACTIVATE_TAB: '1',
+                AGY_MY_CHROME_STATE_DIR: cdpStateDir,
+              },
+            }
+          );
+          let buf = '';
+          let nextId = 1;
+          const pending = new Map();
+          child.stdout.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop();
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const msg = JSON.parse(line);
+              if (msg.id !== undefined && pending.has(msg.id)) {
+                const { resolve } = pending.get(msg.id);
+                pending.delete(msg.id);
+                resolve(msg);
+              }
+            }
+          });
+          return {
+            pid: child.pid,
+            request: (method, params = {}) =>
+              new Promise((resolve, reject) => {
+                const id = nextId++;
+                const timer = setTimeout(() => {
+                  pending.delete(id);
+                  reject(new Error(`CDP proxy timeout waiting for ${method}`));
+                }, 25_000);
+                pending.set(id, {
+                  resolve: (msg) => {
+                    clearTimeout(timer);
+                    resolve(msg);
+                  },
+                });
+                child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+              }),
+            notify: (method, params = {}) => {
+              child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
+            },
+            close: async () => {
+              try { child.stdin.end(); } catch {}
+              await new Promise((r) => setTimeout(r, 200));
+              try { child.kill(); } catch {}
+            },
+          };
+        })();
+
+        await cdpClient.request('initialize', {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'v202-cdp-test', version: '2.0.2' },
+        });
+        cdpClient.notify('notifications/initialized', {});
+        writeActiveConv(cdpStateDir, 'conv-cdp', 'ResyncTest');
+        await cdpClient.request('tools/call', {
+          name: 'browser_set_group',
+          arguments: { name: 'ResyncTest' },
+        });
+
+        const gmailUrl = `http://127.0.0.1:${srvPort}/gmail`;
+        const verifyUrl = `http://127.0.0.1:${srvPort}/apply/verify`;
+        const applyUrl = `http://127.0.0.1:${srvPort}/apply`;
+
+        await cdpClient.request('tools/call', {
+          name: 'browser_navigate',
+          arguments: { url: gmailUrl },
+        });
+        await cdpClient.request('tools/call', {
+          name: 'browser_tabs',
+          arguments: { action: 'new', url: verifyUrl },
+        });
+
+        // 8A: Stray untouched about:blank created externally + explicit browser_tabs(resync)
+        await cdpHttpJson('/json/new?about:blank', 'PUT');
+        await new Promise((r) => setTimeout(r, 180));
+        const resyncRes = await cdpClient.request('tools/call', {
+          name: 'browser_tabs',
+          arguments: { action: 'resync' },
+        });
+        const resyncText = getResultText(resyncRes);
+        assert.match(resyncText, /### Tab Group Resynced/, `Expected resync header:\n${resyncText}`);
+        assert.match(resyncText, /Restored active tab:.*\/apply\/verify/, `Expected restored verify tab:\n${resyncText}`);
+        assert.equal(
+          countTabLines(resyncText).length,
+          2,
+          `Resync must close stray untouched about:blank and keep Gmail + Apply Verify:\n${resyncText}`
+        );
+        const cdpChildren = queryChildProcesses(cdpClient.pid);
+        assert.equal(
+          cdpChildren.filter((p) => /^node(\.exe)?$/i.test(p.Name || '')).length,
+          0,
+          'CDP resync must keep 0 child node.exe processes'
+        );
+
+        // 8B: Navigate active tab to /apply, test hidden-tab auto-activation on browser_click
+        await cdpClient.request('tools/call', {
+          name: 'browser_navigate',
+          arguments: { url: applyUrl },
+        });
+        const applySnap = getResultText(
+          await cdpClient.request('tools/call', { name: 'browser_snapshot', arguments: {} })
+        );
+        const applyBtnRef = /button "Save Step".*?\[ref=((?:f\d+)?e\d+)\]/i.exec(applySnap)?.[1];
+        assert.ok(applyBtnRef, `Expected Save Step button ref:\n${applySnap}`);
+
+        const targetsBefore = await cdpHttpJson('/json/list');
+        const gmailTarget = targetsBefore.find((t) => t.type === 'page' && t.url.startsWith(gmailUrl));
+        assert.ok(gmailTarget?.id, 'Located Gmail target id');
+        await cdpHttpJson(`/json/activate/${gmailTarget.id}`);
+        await new Promise((r) => setTimeout(r, 180));
+        const hiddenCheck = getResultText(
+          await cdpClient.request('tools/call', {
+            name: 'browser_evaluate',
+            arguments: { function: '() => document.hidden' },
+          })
+        );
+        const wasHidden = /true/.test(hiddenCheck);
+        const clickHiddenRes = await cdpClient.request('tools/call', {
+          name: 'browser_click',
+          arguments: { element: 'Save Step button', target: applyBtnRef },
+        });
+        assert.ok(!clickHiddenRes.error && !clickHiddenRes.result?.isError, `Click on hidden tab succeeded: ${getResultText(clickHiddenRes)}`);
+        const postClickState = getResultText(
+          await cdpClient.request('tools/call', {
+            name: 'browser_evaluate',
+            arguments: { function: '() => ({ hidden: document.hidden, clicks: window.__applyClicks })' },
+          })
+        );
+        assert.match(postClickState, /"clicks":\s*1/, 'Hidden-tab click mutated DOM cleanly');
+        if (wasHidden) {
+          assert.match(postClickState, /"hidden":\s*false/, 'Hidden tab was auto-activated to visible');
+        }
+        benchmarks.hiddenTabWasHidden = wasHidden;
+
+        // 8C: Continuous stray about:blank cleanup even after blankState === 'handled'
+        await cdpHttpJson('/json/new?about:blank', 'PUT');
+        await new Promise((r) => setTimeout(r, 180));
+        const pagesBeforeBlankScrub = (await cdpHttpJson('/json/list')).filter((t) => t.type === 'page');
+        assert.equal(
+          pagesBeforeBlankScrub.length,
+          3,
+          `Expected 3 page targets before blank scrub, got ${pagesBeforeBlankScrub.length}`
+        );
+        const listAfterBlank = getResultText(
+          await cdpClient.request('tools/call', {
+            name: 'browser_tabs',
+            arguments: { action: 'list' },
+          })
+        );
+        assert.equal(
+          countTabLines(listAfterBlank).length,
+          2,
+          `Continuous blank cleanup must close stray untouched about:blank after blankState=handled:\n${listAfterBlank}`
+        );
+        const pagesAfterBlankScrub = (await cdpHttpJson('/json/list')).filter((t) => t.type === 'page');
+        assert.equal(
+          pagesAfterBlankScrub.length,
+          2,
+          `Expected 2 page targets after blank scrub, got ${pagesAfterBlankScrub.length}`
+        );
+
+        // 8D: External active-tab close triggers at most 1 resync & settles cleanly onto Gmail
+        const targetsNow = await cdpHttpJson('/json/list');
+        const applyTarget = targetsNow.find((t) => t.type === 'page' && t.url.startsWith(applyUrl));
+        assert.ok(applyTarget?.id, 'Located Apply target id');
+        await new Promise((r) => setTimeout(r, 2100)); // Wait past 2000ms test cooldown
+        await cdpHttpJson(`/json/close/${applyTarget.id}`);
+        await new Promise((r) => setTimeout(r, 180));
+
+        const afterExternalClose1 = getResultText(
+          await cdpClient.request('tools/call', {
+            name: 'browser_tabs',
+            arguments: { action: 'list' },
+          })
+        );
+        assert.equal(countTabLines(afterExternalClose1).length, 1, `Settled cleanly to 1 remaining tab:\n${afterExternalClose1}`);
+        assert.match(afterExternalClose1, /Gmail Mock Inbox/);
+
+        // Follow-up call must remain stable on Gmail (no resync loop)
+        const afterExternalClose2 = getResultText(
+          await cdpClient.request('tools/call', {
+            name: 'browser_tabs',
+            arguments: { action: 'list' },
+          })
+        );
+        assert.equal(countTabLines(afterExternalClose2).length, 1);
+        assert.match(afterExternalClose2, /Gmail Mock Inbox/);
+
+        // 8E: Agent explicit close cleans tracking cleanly without error
+        await cdpClient.request('tools/call', {
+          name: 'browser_tabs',
+          arguments: { action: 'new', url: `${gmailUrl}?tmp=1` },
+        });
+        await cdpClient.request('tools/call', {
+          name: 'browser_tabs',
+          arguments: { action: 'close' },
+        });
+        const afterAgentClose = getResultText(
+          await cdpClient.request('tools/call', {
+            name: 'browser_tabs',
+            arguments: { action: 'list' },
+          })
+        );
+        assert.equal(countTabLines(afterAgentClose).length, 1);
+        assert.match(afterAgentClose, /Gmail Mock Inbox/);
+      } finally {
+        if (cdpClient) await cdpClient.close();
+        try { chromeProc.kill(); } catch {}
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+
     console.log('BENCHMARKS:', JSON.stringify(benchmarks, null, 2));
-    console.log('ALL MY-CHROME V2.0.1 ROUTER, BATCH, LOSSLESS SLIMMER, DIFF ISOLATION & STRICT-CSP CURSOR TESTS PASSED');
+    console.log('ALL MY-CHROME V2.0.2 ROUTER, BATCH, RESYNC, LOSSLESS SLIMMER, DIFF ISOLATION & STRICT-CSP CURSOR TESTS PASSED');
   } finally {
     await new Promise((resolve) => httpServer.close(resolve));
     fs.rmSync(tmpRoot, { recursive: true, force: true });

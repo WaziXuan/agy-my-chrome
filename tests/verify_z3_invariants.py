@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Formal Z3 SMT invariant verification suite for ``my-chrome`` v2.0.1.
+"""Formal Z3 SMT invariant verification suite for ``my-chrome`` v2.0.2.
 
-Proves 5 core correctness invariants across ``cursor-proxy.mjs``,
+Proves 6 core correctness invariants across ``cursor-proxy.mjs``,
 ``readonly_hook.py``, ``snapshot-slim.mjs``, and ``save-token.ps1``.
 For every invariant, runs BOTH:
   (a) Broken historical model -> asserts ``s.check() == sat`` and prints a
       concrete Z3-synthesized counterexample witness.
-  (b) Fixed ``v2.0.1`` model -> asserts non-vacuity of premises and proves
+  (b) Fixed ``v2.0.2`` model -> asserts non-vacuity of premises and proves
       the negated safety invariant is ``unsat`` (``s.check() == unsat``).
 
-Exits with status 0 iff all 10 Z3 checks (5x sat + 5x unsat) succeed.
+Exits with status 0 iff all 12 Z3 checks (6x sat + 6x unsat) succeed.
 """
 from __future__ import annotations
 
@@ -1348,9 +1348,414 @@ def verify_invariant_5_leveldb_token_seq() -> tuple[str, str]:
     return ce_5, proof_5
 
 
+# ============================================================================
+# Invariant 6: Tab-Detach Auto-Resync, Cooldown & Blank Cleanup (tab_resync_lifecycle)
+# ============================================================================
+def verify_invariant_6_tab_resync_lifecycle() -> tuple[str, str]:
+    """Model cursor-proxy.mjs tab-group resync, cooldown, and continuous blank cleanup.
+
+    Events modeled across 3 symbolic steps:
+      0 = OP_NORMAL_CALL           (no tab loss, normal in-group operation)
+      1 = OP_USER_INPLACE_NAV      (active real tab navigates URL in place)
+      2 = OP_USER_CLOSE_BG_TAB     (background real tab closed; active tab still alive)
+      3 = OP_AGENT_CLOSE_TAB       (agent calls browser_tabs(close) on active tab)
+      4 = OP_EXT_DETACH_ACTIVE     (extension drops active form tab; sibling stays)
+      5 = OP_EXT_DETACH_ALL        (extension drops all tabs; stray about:blank appears)
+      6 = OP_USER_CLOSE_ACTIVE_TAB (user genuinely closes active tab in Chrome)
+      7 = OP_EXPLICIT_RESYNC       (agent calls browser_tabs(resync))
+
+    - Broken (v2.0.1): no resync on extension detach and blank cleanup stops once
+      ``blankState == 'handled'``.
+    - Fixed (v2.0.2): dual-trigger resync (auto with 15,000 ms cooldown + explicit),
+      post-resync target restoration (exact / same-origin path prefix), bounded
+      single-shot behavior on genuine close, and continuous untouched-blank cleanup.
+    """
+    OP_NORMAL_CALL = 0
+    OP_USER_INPLACE_NAV = 1
+    OP_USER_CLOSE_BG_TAB = 2
+    OP_AGENT_CLOSE_TAB = 3
+    OP_EXT_DETACH_ACTIVE = 4
+    OP_EXT_DETACH_ALL = 5
+    OP_USER_CLOSE_ACTIVE_TAB = 6
+    OP_EXPLICIT_RESYNC = 7
+
+    COOLDOWN_MS = 15000
+
+    # --- (a) Broken v2.0.1 model: no detach resync & one-shot blank cleanup ---
+    sb = Solver()
+    b_ev = Int("b6_ev")
+    b_blank_handled = Bool("b6_blank_handled")
+    b_real_tabs_chrome = Int("b6_real_chrome")
+    b_real_tabs_seen = Int("b6_real_seen")
+    b_blank_present = Bool("b6_blank_present")
+    b_active_attached = Bool("b6_active_attached")
+
+    sb.add(b_blank_handled == BoolVal(True))
+    sb.add(Or(b_ev == OP_EXT_DETACH_ACTIVE, b_ev == OP_EXT_DETACH_ALL))
+    sb.add(b_real_tabs_chrome >= 1)
+    sb.add(
+        Implies(
+            b_ev == OP_EXT_DETACH_ACTIVE,
+            And(b_real_tabs_chrome >= 2, b_real_tabs_seen == b_real_tabs_chrome - 1, Not(b_active_attached)),
+        )
+    )
+    sb.add(
+        Implies(
+            b_ev == OP_EXT_DETACH_ALL,
+            And(b_real_tabs_seen == 0, b_blank_present == BoolVal(True), Not(b_active_attached)),
+        )
+    )
+    # Broken v2.0.1 never resyncs and skips blank cleanup when blankState == 'handled'
+    b_did_resync = BoolVal(False)
+    b_blank_lingers = And(b_blank_present, b_real_tabs_chrome >= 1, b_blank_handled)
+    # Negated safety: either active tab stays detached OR stray blank lingers
+    sb.add(Or(And(Not(b_active_attached), Not(b_did_resync)), b_blank_lingers))
+
+    res_broken = sb.check()
+    assert res_broken == sat, f"Invariant 6 broken model expected sat, got {res_broken}"
+    mb = sb.model()
+    ev_val = _eval_int(mb, b_ev)
+    ev_name = "OP_EXT_DETACH_ACTIVE" if ev_val == OP_EXT_DETACH_ACTIVE else "OP_EXT_DETACH_ALL"
+    ce_6 = (
+        f"After {ev_name} with blankState=handled (chrome_real={_eval_int(mb, b_real_tabs_chrome)}, "
+        f"seen={_eval_int(mb, b_real_tabs_seen)}), v2.0.1 never resynced "
+        f"(active_attached={_eval_bool(mb, b_active_attached)}, "
+        f"blank_lingers={_eval_bool(mb, b_blank_lingers)})."
+    )
+
+    # --- (b) Fixed v2.0.2 model: 2-step symbolic state machine ---
+    sf = Solver()
+    n_steps = 2
+
+    # Initial committed state before step 0:
+    # Chrome actually has chrome_real_0 >= 1 real tabs; sibling bg tabs = bg_0; active target exists.
+    # Tracked state matches Chrome before the event: tracked_count = active_exists + bg_count.
+    chrome_active_0 = BoolVal(True)
+    chrome_bg_0 = Int("f6_bg_0")
+    sf.add(chrome_bg_0 >= 0, chrome_bg_0 <= 2)
+
+    # Symbolic URL tags: 1=target_apply, 2=target_apply_redirect (same origin+path prefix), 3=sibling_gmail
+    active_url_0 = IntVal(1)
+    chrome_real_total = [Int(f"f6_cr_{t}") for t in range(n_steps + 1)]
+    chrome_has_target = [Bool(f"f6_cht_{t}") for t in range(n_steps + 1)]
+    seen_real_total = [Int(f"f6_sr_{t}") for t in range(n_steps + 1)]
+    seen_has_last_active = [Bool(f"f6_shla_{t}") for t in range(n_steps + 1)]
+    seen_has_untouched_blank = [Bool(f"f6_shub_{t}") for t in range(n_steps + 1)]
+    blank_state_handled = [Bool(f"f6_bsh_{t}") for t in range(n_steps + 1)]
+    tracked_real_count = [Int(f"f6_trc_{t}") for t in range(n_steps + 1)]
+    has_last_active_url = [Bool(f"f6_hla_{t}") for t in range(n_steps + 1)]
+    last_active_url = [Int(f"f6_lau_{t}") for t in range(n_steps + 1)]
+    cooldown_until = [Int(f"f6_cd_{t}") for t in range(n_steps + 1)]
+    ts = [Int(f"f6_ts_{t}") for t in range(n_steps)]
+    op = [Int(f"f6_op_{t}") for t in range(n_steps)]
+    did_resync = [Bool(f"f6_resync_{t}") for t in range(n_steps)]
+    restored_target = [Bool(f"f6_restored_{t}") for t in range(n_steps)]
+    final_has_lingering_blank = [Bool(f"f6_lblank_{t}") for t in range(n_steps)]
+
+    # Initial state: session tracks active_url_0 (=1) + chrome_bg_0 siblings
+    sf.add(chrome_real_total[0] == 1 + chrome_bg_0)
+    sf.add(chrome_has_target[0] == chrome_active_0)
+    sf.add(tracked_real_count[0] == 1 + chrome_bg_0)
+    sf.add(has_last_active_url[0] == BoolVal(True))
+    sf.add(last_active_url[0] == active_url_0)
+    sf.add(cooldown_until[0] == 0)
+    sf.add(blank_state_handled[0] == BoolVal(True))
+
+    sf.add(ts[0] >= 0, ts[1] >= ts[0])
+    for t in range(n_steps):
+        sf.add(op[t] >= 0, op[t] <= 7)
+
+        # Model precondition of each event on Chrome & attached view right before tool execution:
+        # 1. OP_USER_INPLACE_NAV: active tab navigated 1 -> 2, count unchanged
+        sf.add(
+            Implies(
+                op[t] == OP_NORMAL_CALL,
+                And(
+                    seen_real_total[t] == chrome_real_total[t],
+                    seen_has_last_active[t] == has_last_active_url[t],
+                    seen_has_untouched_blank[t] == BoolVal(False),
+                ),
+            )
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_USER_INPLACE_NAV,
+                And(
+                    tracked_real_count[t] >= 1,
+                    seen_real_total[t] == tracked_real_count[t],
+                    # Even though URL changed (1 -> 2), total real count did NOT decrease!
+                    seen_has_last_active[t] == BoolVal(False),
+                    seen_has_untouched_blank[t] == BoolVal(False),
+                ),
+            )
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_USER_CLOSE_BG_TAB,
+                And(
+                    tracked_real_count[t] >= 2,
+                    seen_real_total[t] == tracked_real_count[t] - 1,
+                    # Active tab URL is still present!
+                    seen_has_last_active[t] == has_last_active_url[t],
+                    seen_has_untouched_blank[t] == BoolVal(False),
+                ),
+            )
+        )
+        # OP_AGENT_CLOSE_TAB: recordExplicitTabCloseIntent already decrements tracked_real_count & clears last_active_url
+        eff_tracked_after_intent = If(
+            op[t] == OP_AGENT_CLOSE_TAB,
+            If(tracked_real_count[t] > 0, tracked_real_count[t] - 1, 0),
+            tracked_real_count[t],
+        )
+        eff_has_last_after_intent = If(
+            op[t] == OP_AGENT_CLOSE_TAB,
+            BoolVal(False),
+            has_last_active_url[t],
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_AGENT_CLOSE_TAB,
+                And(
+                    tracked_real_count[t] >= 1,
+                    seen_real_total[t] == tracked_real_count[t],
+                    seen_has_last_active[t] == has_last_active_url[t],
+                    seen_has_untouched_blank[t] == BoolVal(False),
+                ),
+            )
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_EXT_DETACH_ACTIVE,
+                And(
+                    chrome_real_total[t] >= 2,
+                    chrome_has_target[t],
+                    tracked_real_count[t] >= 2,
+                    has_last_active_url[t],
+                    seen_real_total[t] == chrome_real_total[t] - 1,
+                    seen_has_last_active[t] == BoolVal(False),
+                    seen_has_untouched_blank[t] == BoolVal(True),
+                ),
+            )
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_EXT_DETACH_ALL,
+                And(
+                    chrome_real_total[t] >= 1,
+                    chrome_has_target[t],
+                    tracked_real_count[t] >= 1,
+                    has_last_active_url[t],
+                    seen_real_total[t] == 0,
+                    seen_has_last_active[t] == BoolVal(False),
+                    seen_has_untouched_blank[t] == BoolVal(True),
+                ),
+            )
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_USER_CLOSE_ACTIVE_TAB,
+                And(
+                    chrome_real_total[t] >= 1,
+                    chrome_has_target[t],
+                    tracked_real_count[t] >= 1,
+                    has_last_active_url[t],
+                    seen_real_total[t] == chrome_real_total[t] - 1,
+                    seen_has_last_active[t] == BoolVal(False),
+                    seen_has_untouched_blank[t] == BoolVal(False),
+                ),
+            )
+        )
+        sf.add(
+            Implies(
+                op[t] == OP_EXPLICIT_RESYNC,
+                And(
+                    seen_real_total[t] <= chrome_real_total[t],
+                    seen_real_total[t] >= 0,
+                ),
+            )
+        )
+
+        # Exact cursor-proxy.mjs v2.0.2 detectAutoResyncReason() + explicit resync logic:
+        is_explicit = op[t] == OP_EXPLICIT_RESYNC
+        cooldown_ready = ts[t] >= cooldown_until[t]
+        all_real_dropped = seen_real_total[t] == 0
+        active_real_dropped = And(
+            eff_has_last_after_intent,
+            seen_real_total[t] < eff_tracked_after_intent,
+            Not(seen_has_last_active[t]),
+        )
+        auto_trigger = And(
+            Not(is_explicit),
+            cooldown_ready,
+            eff_tracked_after_intent > 0,
+            Or(all_real_dropped, active_real_dropped),
+        )
+        sf.add(did_resync[t] == Or(is_explicit, auto_trigger))
+
+        # Chrome real tab count after event:
+        post_chrome_real = If(
+            Or(op[t] == OP_USER_CLOSE_BG_TAB, op[t] == OP_AGENT_CLOSE_TAB, op[t] == OP_USER_CLOSE_ACTIVE_TAB),
+            If(chrome_real_total[t] > 0, chrome_real_total[t] - 1, 0),
+            chrome_real_total[t],
+        )
+        post_chrome_has_target = If(
+            Or(op[t] == OP_AGENT_CLOSE_TAB, op[t] == OP_USER_CLOSE_ACTIVE_TAB),
+            BoolVal(False),
+            chrome_has_target[t],
+        )
+        sf.add(chrome_real_total[t + 1] == post_chrome_real)
+        sf.add(chrome_has_target[t + 1] == post_chrome_has_target)
+
+        # Result after resyncSession() + continuous handleInitialBlankTab():
+        # - On resync, proxy re-attaches all post_chrome_real tabs, closes untouched blank when
+        #   post_chrome_real >= 1, and pickBestTabMatch restores target whenever post_chrome_has_target.
+        # - Without resync, handleInitialBlankTab closes untouched blank whenever seen_real_total >= 1.
+        post_seen_real = If(
+            did_resync[t],
+            post_chrome_real,
+            If(op[t] == OP_AGENT_CLOSE_TAB, post_chrome_real, seen_real_total[t]),
+        )
+        sf.add(
+            restored_target[t]
+            == If(did_resync[t], post_chrome_has_target, BoolVal(False))
+        )
+        # Post-step cleanup predicate: v2.0.2 runs blank cleanup on resync OR whenever >= 1 real tab exists
+        ran_blank_cleanup = Or(did_resync[t], post_seen_real >= 1)
+        sf.add(
+            final_has_lingering_blank[t]
+            == And(seen_has_untouched_blank[t], post_chrome_real >= 1, Not(ran_blank_cleanup))
+        )
+
+        # State updates (including v2.0.2 preserve-on-cooldown rule in updateSessionTabTracking):
+        # If all real tabs vanish inside cooldown without resync or explicit close, preserve
+        # tracked_real_count & last_active_url so the next call after cooldown recovers!
+        preserve_on_cooldown = And(
+            Not(did_resync[t]),
+            op[t] != OP_AGENT_CLOSE_TAB,
+            ts[t] < cooldown_until[t],
+            post_seen_real == 0,
+            eff_tracked_after_intent > 0,
+        )
+        sf.add(
+            tracked_real_count[t + 1]
+            == If(preserve_on_cooldown, eff_tracked_after_intent, post_seen_real)
+        )
+        sf.add(
+            has_last_active_url[t + 1]
+            == If(
+                preserve_on_cooldown,
+                eff_has_last_after_intent,
+                If(
+                    did_resync[t],
+                    post_seen_real > 0,
+                    If(
+                        post_seen_real == 0,
+                        BoolVal(False),
+                        If(op[t] == OP_AGENT_CLOSE_TAB, post_seen_real > 0, has_last_active_url[t]),
+                    ),
+                ),
+            )
+        )
+        sf.add(last_active_url[t + 1] == last_active_url[t])
+        sf.add(
+            cooldown_until[t + 1]
+            == If(did_resync[t], ts[t] + COOLDOWN_MS, cooldown_until[t])
+        )
+        sf.add(blank_state_handled[t + 1] == Or(blank_state_handled[t], post_seen_real >= 1))
+
+    # Non-vacuity check
+    sf.push()
+    assert sf.check() == sat, "Invariant 6 fixed premises are unexpectedly vacuous"
+    sf.pop()
+
+    # Safety properties to prove UNSAT when negated:
+    p_no_false_positive = And(
+        *[
+            Implies(
+                Or(
+                    op[t] == OP_NORMAL_CALL,
+                    op[t] == OP_USER_INPLACE_NAV,
+                    op[t] == OP_USER_CLOSE_BG_TAB,
+                    op[t] == OP_AGENT_CLOSE_TAB,
+                ),
+                Not(did_resync[t]),
+            )
+            for t in range(n_steps)
+        ]
+    )
+    p_recovers_on_detach = And(
+        *[
+            Implies(
+                And(
+                    Or(op[t] == OP_EXT_DETACH_ACTIVE, op[t] == OP_EXT_DETACH_ALL),
+                    ts[t] >= cooldown_until[t],
+                ),
+                And(did_resync[t], restored_target[t], Not(final_has_lingering_blank[t])),
+            )
+            for t in range(n_steps)
+        ]
+    )
+    p_explicit_always_resyncs = And(
+        *[
+            Implies(op[t] == OP_EXPLICIT_RESYNC, did_resync[t])
+            for t in range(n_steps)
+        ]
+    )
+    # Blank cleanup invariant: whenever the proxy has attached >= 1 real tab OR ran resync,
+    # zero untouched about:blank placeholders may linger regardless of prior blankState.
+    p_no_lingering_blank = And(
+        *[
+            Implies(
+                Or(did_resync[t], seen_real_total[t] >= 1),
+                Not(final_has_lingering_blank[t]),
+            )
+            for t in range(n_steps)
+        ]
+    )
+    # Recovery-after-cooldown invariant: if Step 0 or Step 1 detached all tabs inside cooldown,
+    # tracked_real_count and last_active_url are preserved so the next call outside cooldown
+    # automatically resyncs and restores the target tab!
+    p_preserved_for_cooldown_recovery = And(
+        *[
+            Implies(
+                And(op[t] == OP_EXT_DETACH_ALL, Not(did_resync[t])),
+                And(tracked_real_count[t + 1] > 0, has_last_active_url[t + 1]),
+            )
+            for t in range(n_steps)
+        ]
+    )
+    # Single-shot boundedness on genuine user active-tab close:
+    # Step 0 genuinely closes the active tab (triggers at most 1 resync), then Step 1 is a normal
+    # call within OR even after cooldown -> MUST NOT resync again because tracked_real_count was updated!
+    p_no_loop_after_real_close = Implies(
+        And(op[0] == OP_USER_CLOSE_ACTIVE_TAB, op[1] == OP_NORMAL_CALL),
+        Not(did_resync[1]),
+    )
+
+    sf.add(
+        Not(
+            And(
+                p_no_false_positive,
+                p_recovers_on_detach,
+                p_explicit_always_resyncs,
+                p_no_lingering_blank,
+                p_preserved_for_cooldown_recovery,
+                p_no_loop_after_real_close,
+            )
+        )
+    )
+    res_fixed = sf.check()
+    assert res_fixed == unsat, f"Invariant 6 fixed model expected unsat, got {res_fixed}"
+    proof_6 = (
+        "UNSAT across all 2-step event sequences (normal/in-place nav/bg close/agent close/"
+        "detach active/detach all/real active close/explicit resync) and 15,000ms cooldown."
+    )
+    return ce_6, proof_6
+
+
 def main() -> int:
     t0 = time.perf_counter()
-    print(f"=== my-chrome v2.0.1 Z3 Formal Invariant Suite (Z3 {z3.get_version_string()}) ===\n")
+    print(f"=== my-chrome v2.0.2 Z3 Formal Invariant Suite (Z3 {z3.get_version_string()}) ===\n")
 
     checks = [
         ("1. ticket_routing", verify_invariant_1_ticket_routing),
@@ -1358,6 +1763,7 @@ def main() -> int:
         ("3. aria_tree_compaction", verify_invariant_3_aria_tree_compaction),
         ("4. utf8_clean_truncation", verify_invariant_4_utf8_clean_truncation),
         ("5. leveldb_token_seq", verify_invariant_5_leveldb_token_seq),
+        ("6. tab_resync_lifecycle", verify_invariant_6_tab_resync_lifecycle),
     ]
 
     passed_sat = 0
@@ -1371,12 +1777,12 @@ def main() -> int:
         passed_unsat += 1
         print(f"[{label}] ({elapsed_ms:.1f} ms)")
         print(f"  (a) Broken historical model : SAT   -> {counterexample}")
-        print(f"  (b) Fixed v2.0.1 invariant  : UNSAT -> {proof_summary}\n")
+        print(f"  (b) Fixed v2.0.2 invariant  : UNSAT -> {proof_summary}\n")
 
     total_ms = (time.perf_counter() - t0) * 1000.0
-    assert passed_sat == 5 and passed_unsat == 5
+    assert passed_sat == 6 and passed_unsat == 6
     print(
-        f"ALL 10 Z3 CHECKS PASSED ({passed_sat}x SAT counterexamples + "
+        f"ALL 12 Z3 CHECKS PASSED ({passed_sat}x SAT counterexamples + "
         f"{passed_unsat}x UNSAT proofs) in {total_ms:.1f} ms."
     )
     return 0

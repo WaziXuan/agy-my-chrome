@@ -1,4 +1,4 @@
-"""Unit tests for plugin/scripts/readonly_hook.py (v2.0 approval, tickets, batch & Bug #1/#4a/#4b)."""
+"""Unit tests for plugin/scripts/readonly_hook.py (v2.0.2 approval, tickets, batch, resync & Bug #1/#4a/#4b)."""
 from __future__ import annotations
 
 import importlib.util
@@ -83,13 +83,14 @@ class ReadonlyHookTests(unittest.TestCase):
             )
             self.assertEqual(res, {}, f"{tool} with filename must defer to native ask")
 
-    def test_browser_tabs_allows_only_list(self):
-        allow_res = mod.decide(
-            _lazy_payload("my-chrome_my-chrome", "browser_tabs", {"action": "list"}),
-            config_root=self.no_cfg,
-            state_dir=self.state_dir,
-        )
-        self.assertEqual(allow_res.get("decision"), "allow")
+    def test_browser_tabs_allows_only_list_and_resync(self):
+        for action in ("list", "resync"):
+            allow_res = mod.decide(
+                _lazy_payload("my-chrome_my-chrome", "browser_tabs", {"action": action}),
+                config_root=self.no_cfg,
+                state_dir=self.state_dir,
+            )
+            self.assertEqual(allow_res.get("decision"), "allow", f"browser_tabs action={action} must auto-allow")
 
         for action in ("new", "close", "select"):
             res = mod.decide(
@@ -216,6 +217,7 @@ class ReadonlyHookTests(unittest.TestCase):
         # Cross-process byte-for-byte parity check with cursor-proxy.mjs in Node.js
         cases = [
             ("browser_set_group", {"name": "✦ HKPC"}),
+            ("browser_tabs", {"action": "resync"}),
             ("browser_mouse_click_xy", {"y": 240.0, "x": 100.0}),
             ("browser_fill_form", {
                 "fields": [
@@ -328,6 +330,7 @@ class ReadonlyHookTests(unittest.TestCase):
         pure_batch = {
             "actions": [
                 {"tool": "browser_tabs", "arguments": {"action": "list"}},
+                {"tool": "browser_tabs", "arguments": {"action": "resync"}},
                 {"tool": "browser_snapshot", "arguments": {"interactive": True}},
                 {"tool": "browser_find", "arguments": {"text": "Submit"}},
                 {"tool": "browser_console_messages"},

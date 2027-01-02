@@ -1,4 +1,4 @@
-"""Per-call read-only MCP approval + Gruper-style short group routing for my-chrome v2.0.
+"""Per-call read-only MCP approval + Gruper-style short group routing for my-chrome v2.0.2.
 
 1. Records the active ``conversationId``, a compact Gruper-style fallback group
    label (Course Code > Specific Project Folder > Core Conversation Topic Keyword),
@@ -636,7 +636,7 @@ def _is_qualifying_readonly(mcp_tool: str, mcp_args: dict) -> bool:
         filename = mcp_args.get("filename")
         return filename is None or (isinstance(filename, str) and filename == "")
     if mcp_tool == "browser_tabs":
-        return mcp_args.get("action") == "list"
+        return mcp_args.get("action") in ("list", "resync")
     if mcp_tool == "browser_batch":
         actions = mcp_args.get("actions")
         if not isinstance(actions, list) or not (1 <= len(actions) <= 20):

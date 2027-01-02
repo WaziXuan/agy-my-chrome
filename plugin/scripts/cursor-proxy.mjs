@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * `my-chrome` v2.0 — Single-Process In-Memory Multiplexer, `browser_batch` Pipeline,
- * Zero-Settle In-Process Cursor Driver & 30 KB Snapshot Slimmer/Differ.
+ * `my-chrome` v2.0.2 — Single-Process In-Memory Multiplexer, `browser_batch` Pipeline,
+ * Tab-Detach Auto-Resync, Hidden-Tab Auto-Activation, Zero-Settle In-Process Cursor Driver
+ * & 30 KB Snapshot Slimmer/Differ.
  *
  * Architecture:
  * 1. ONE single `node.exe` OS process total:
@@ -73,6 +74,17 @@ const SESSION_IDLE_MS = Math.max(
   60_000,
   Number.parseInt(process.env.AGY_WORKER_IDLE_MS ?? String(30 * 60 * 1000), 10) || 30 * 60 * 1000
 );
+const RESYNC_COOLDOWN_MS = Math.max(
+  1000,
+  Number.parseInt(process.env.AGY_RESYNC_COOLDOWN_MS ?? '15000', 10) || 15_000
+);
+const RESYNC_SETTLE_MS = Math.max(
+  50,
+  Math.min(1000, Number.parseInt(process.env.AGY_RESYNC_SETTLE_MS ?? '150', 10) || 150)
+);
+const AUTO_ACTIVATE_HIDDEN_TAB = !['0', 'false', 'off', 'no'].includes(
+  String(process.env.AGY_AUTO_ACTIVATE_TAB ?? '1').trim().toLowerCase()
+);
 const CURSOR_LABEL = process.env.AGY_CURSOR_LABEL || 'Antigravity';
 const CURSOR_COLOR = process.env.AGY_CURSOR_COLOR || '#1a73e8';
 const GROUP_PREFIX = process.env.AGY_GROUP_PREFIX ?? '✦ ';
@@ -90,6 +102,7 @@ function parseLegacyArgv(argv) {
     headless: false,
     isolated: false,
     extension: true,
+    cdpEndpoint: undefined,
     executablePath: undefined,
     outputDir: path.join(os.tmpdir(), 'agy-my-chrome-output'),
     capabilities: ['core', 'vision', 'pdf'],
@@ -107,6 +120,10 @@ function parseLegacyArgv(argv) {
       opts.extension = false;
     } else if (a === '--extension') {
       opts.extension = true;
+    } else if (a === '--cdp-endpoint' && i + 1 < argv.length) {
+      opts.cdpEndpoint = argv[++i];
+      opts.extension = false;
+      opts.isolated = false;
     } else if (a === '--executable-path' && i + 1 < argv.length) {
       opts.executablePath = argv[++i];
     } else if (a === '--output-dir' && i + 1 < argv.length) {
@@ -745,6 +762,21 @@ function buildDiscoveryConfig() {
 
 function buildSessionConfig(groupTitle) {
   fs.mkdirSync(launchOpts.outputDir, { recursive: true });
+  if (launchOpts.cdpEndpoint) {
+    return {
+      browser: {
+        isolated: false,
+        cdpEndpoint: launchOpts.cdpEndpoint,
+        initPage: [INIT_PAGE_CURSOR_PATH],
+      },
+      sessionName: groupTitle,
+      capabilities: launchOpts.capabilities,
+      outputDir: launchOpts.outputDir,
+      ignoreRoots: true,
+      timeouts: { settle: DEFAULT_SETTLE_MS },
+      snapshot: { mode: 'full', boxes: launchOpts.snapshotBoxes },
+    };
+  }
   if (!launchOpts.extension) {
     return {
       browser: {
@@ -784,7 +816,7 @@ let clientFraming = 'newline';
 let clientInitParams = {
   protocolVersion: '2024-11-05',
   capabilities: {},
-  clientInfo: { name: 'antigravity-my-chrome', version: '2.0.1' },
+  clientInfo: { name: 'antigravity-my-chrome', version: '2.0.2' },
 };
 let cachedInitializeResult = null;
 let cachedToolsList = null;
@@ -818,6 +850,28 @@ async function ensureDiscoveryMetadata() {
       const enhancedTools = baseTools
         .filter((t) => t?.name !== 'browser_set_group' && t?.name !== 'browser_batch')
         .map((t) => {
+          if (t?.name === 'browser_tabs' && t.inputSchema?.properties?.action) {
+            const actionProp = t.inputSchema.properties.action;
+            const baseEnum = Array.isArray(actionProp.enum) ? actionProp.enum : [];
+            const nextEnum = Array.from(new Set([...baseEnum, 'resync']));
+            const extraDesc =
+              ' Use "resync" to re-attach all tabs inside the active "✦ <ShortName>" Chrome tab group after a tab loses its Playwright "✓" badge, remove stray about:blank placeholders, and restore active selection to the target tab.';
+            return {
+              ...t,
+              description: `${t.description || 'Manage browser tabs.'}${extraDesc}`,
+              inputSchema: {
+                ...t.inputSchema,
+                properties: {
+                  ...t.inputSchema.properties,
+                  action: {
+                    ...actionProp,
+                    enum: nextEnum,
+                    description: `${actionProp.description || 'Operation to perform'}${extraDesc}`,
+                  },
+                },
+              },
+            };
+          }
           if (t?.name === 'browser_snapshot' && t.inputSchema?.properties) {
             return {
               ...t,
@@ -865,6 +919,10 @@ function getOrCreateSession(groupTitle) {
     client: null,
     lastPos: null,
     blankState: 'fresh', // 'fresh' | 'handled'
+    trackedRealUrls: [],
+    lastActiveRealUrl: '',
+    resyncCooldownUntil: 0,
+    resyncCount: 0,
     diffTracker: new SnapshotDiffTracker(),
     queue: Promise.resolve(),
     idleTimer: null,
@@ -1064,33 +1122,337 @@ async function callSessionTool(session, name, args, timeoutMs = 120_000) {
   return await session.client.request('tools/call', { name, arguments: args }, timeoutMs);
 }
 
+function isBlankUrl(u) {
+  return !u || u === 'about:blank';
+}
+
+export function parseStructuredTabLines(res) {
+  const lines = parseTabListLines(res);
+  const parsed = [];
+  for (const line of lines) {
+    const m = /^-\s+(\d+):\s*(\(current\)\s+)?\[(.*)\]\(([^)]*)\)\s*$/.exec(line);
+    if (!m) continue;
+    const index = Number.parseInt(m[1], 10);
+    const isCurrent = Boolean(m[2]);
+    const title = m[3];
+    const url = m[4].trim();
+    parsed.push({
+      index,
+      isCurrent,
+      title,
+      url,
+      isUntouchedBlank: title === '' && url === 'about:blank',
+    });
+  }
+  return parsed;
+}
+
+function matchesParentPrefix(pathA, pathB) {
+  const cleanA = pathA.replace(/\/+$/, '');
+  const cleanB = pathB.replace(/\/+$/, '');
+  if (!cleanA || !cleanB) return false;
+  if (cleanA.startsWith(cleanB + '/') || cleanB.startsWith(cleanA + '/')) {
+    return true;
+  }
+  const slashA = cleanA.lastIndexOf('/');
+  const slashB = cleanB.lastIndexOf('/');
+  const parA = slashA > 0 ? cleanA.slice(0, slashA) : '';
+  const parB = slashB > 0 ? cleanB.slice(0, slashB) : '';
+  return Boolean(parA && parA === parB);
+}
+
+export function pickBestTabMatch(parsedTabs, preferredUrl) {
+  if (!preferredUrl || !Array.isArray(parsedTabs)) return null;
+  const candidates = parsedTabs.filter((t) => !t.isUntouchedBlank && !isBlankUrl(t.url));
+  if (candidates.length === 0) return null;
+
+  // Tier 1: exact URL match
+  const exact = candidates.find((t) => t.url === preferredUrl);
+  if (exact) return exact;
+
+  let prefUrlObj;
+  try {
+    prefUrlObj = new URL(preferredUrl);
+  } catch {
+    return null;
+  }
+
+  // Tier 2: same origin + parent path prefix match (e.g. /apply/verify -> /apply)
+  const tier2 = candidates.find((t) => {
+    try {
+      const u = new URL(t.url);
+      return u.origin === prefUrlObj.origin && matchesParentPrefix(u.pathname, prefUrlObj.pathname);
+    } catch {
+      return false;
+    }
+  });
+  if (tier2) return tier2;
+
+  // Tier 3: same origin match
+  const tier3 = candidates.find((t) => {
+    try {
+      return new URL(t.url).origin === prefUrlObj.origin;
+    } catch {
+      return false;
+    }
+  });
+  return tier3 || null;
+}
+
+function isResyncEnabled() {
+  return (
+    launchOpts.extension ||
+    Boolean(launchOpts.cdpEndpoint) ||
+    process.env.AGY_ENABLE_TEST_RESYNC === '1'
+  );
+}
+
+function snapshotLiveTabsFromContext(session) {
+  const ctx = getLiveTabContext(session.groupTitle);
+  if (!ctx || typeof ctx.tabs !== 'function') return null;
+  let tabs;
+  try {
+    tabs = ctx.tabs();
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(tabs)) return null;
+  const urls = tabs.map((t) => {
+    try {
+      return t?.page?.url?.() || '';
+    } catch {
+      return '';
+    }
+  });
+  const realUrls = urls.filter((u) => !isBlankUrl(u));
+  let currentUrl = '';
+  try {
+    currentUrl = ctx.currentTab?.()?.page?.url?.() || '';
+  } catch {}
+  return { totalCount: tabs.length, urls, realUrls, currentUrl };
+}
+
+function updateSessionTabTracking(session, { allowClear = false } = {}) {
+  const st = snapshotLiveTabsFromContext(session);
+  if (!st) return;
+  // During cooldown after a resync, if all real tabs suddenly vanish without an explicit
+  // browser_tabs(close), preserve the last known URLs until the next resync confirms with
+  // Chrome whether they were genuinely closed or detached inside cooldown.
+  if (
+    !allowClear &&
+    Date.now() < session.resyncCooldownUntil &&
+    st.realUrls.length === 0 &&
+    session.trackedRealUrls.length > 0
+  ) {
+    return;
+  }
+  session.trackedRealUrls = st.realUrls.slice();
+  if (!isBlankUrl(st.currentUrl)) {
+    session.lastActiveRealUrl = st.currentUrl;
+  } else if (st.realUrls.length > 0 && !st.realUrls.includes(session.lastActiveRealUrl)) {
+    session.lastActiveRealUrl = st.realUrls[st.realUrls.length - 1];
+  } else if (st.realUrls.length === 0) {
+    session.lastActiveRealUrl = '';
+  }
+}
+
+function recordExplicitTabCloseIntent(session, toolArgs) {
+  const st = snapshotLiveTabsFromContext(session);
+  if (!st) return;
+  const closingUrl =
+    typeof toolArgs?.index === 'number' ? (st.urls[toolArgs.index] || '') : st.currentUrl;
+  if (!closingUrl || isBlankUrl(closingUrl)) return;
+  const idx = session.trackedRealUrls.indexOf(closingUrl);
+  if (idx >= 0) {
+    session.trackedRealUrls.splice(idx, 1);
+  }
+  if (session.lastActiveRealUrl === closingUrl) {
+    session.lastActiveRealUrl =
+      session.trackedRealUrls[session.trackedRealUrls.length - 1] || '';
+  }
+}
+
+const RAF_SENSITIVE_TOOLS = new Set([
+  'browser_click',
+  'browser_fill_form',
+  'browser_select_option',
+  'browser_type',
+  'browser_press_key',
+  'browser_hover',
+  'browser_drag',
+  'browser_drop',
+  'browser_mouse_click_xy',
+  'browser_mouse_move_xy',
+  'browser_mouse_drag_xy',
+  'browser_mouse_wheel',
+  'browser_take_screenshot',
+]);
+
+async function ensureActiveTabVisibleForRaf(session, toolName) {
+  if (!AUTO_ACTIVATE_HIDDEN_TAB || !RAF_SENSITIVE_TOOLS.has(toolName)) return;
+  const tab = getLiveTabContext(session.groupTitle)?.currentTab?.();
+  if (!tab?.page) return;
+  let isHidden = false;
+  let t1;
+  try {
+    isHidden = await Promise.race([
+      tab.page.evaluate(() => document.hidden).catch(() => false),
+      new Promise((res) => {
+        t1 = setTimeout(() => res(false), 400);
+      }),
+    ]);
+  } catch {
+    isHidden = false;
+  } finally {
+    if (t1) clearTimeout(t1);
+  }
+  if (!isHidden) return;
+  let t2;
+  try {
+    await Promise.race([
+      tab.page.bringToFront().catch(() => {}),
+      new Promise((res) => {
+        t2 = setTimeout(res, 600);
+      }),
+    ]);
+  } catch {} finally {
+    if (t2) clearTimeout(t2);
+  }
+}
+
+async function resyncSession(session, { preferredUrl = '', reason = 'explicit' } = {}) {
+  if (!session || session.closed) {
+    throw new Error('Cannot resync a closed session.');
+  }
+  const targetToRestore =
+    preferredUrl ||
+    session.lastActiveRealUrl ||
+    session.trackedRealUrls[session.trackedRealUrls.length - 1] ||
+    '';
+  session.resyncCooldownUntil = Date.now() + RESYNC_COOLDOWN_MS;
+  session.resyncCount += 1;
+
+  const oldClient = session.client;
+  session.client = null;
+  globalThis.__agyTabContexts?.delete(session.groupTitle);
+  if (oldClient) {
+    await oldClient.close().catch(() => {});
+  }
+
+  // Wait briefly so Chrome's extension onClose finishes releaseAll + markOrphan('grey')
+  // before connect.html?resumeSession=true queries getCandidates().
+  await new Promise((r) => setTimeout(r, RESYNC_SETTLE_MS));
+
+  try {
+    const createConn = getCreateConnection();
+    ensureExtensionTokenLoaded(runtimeDirCached);
+    const server = await createConn(buildSessionConfig(session.groupTitle));
+    const newClient = new InProcessMcpClient(server);
+    await newClient.connect(clientInitParams);
+    session.client = newClient;
+    session.readyPromise = Promise.resolve();
+
+    let listRes = await callSessionTool(session, 'browser_tabs', { action: 'list' }, 30_000);
+    let parsed = parseStructuredTabLines(listRes);
+
+    // Pick target (or fallback non-blank tab when the current tab is an untouched blank)
+    // and select it BEFORE closing untouched blanks so `@playwright/mcp` `browser_tabs(list)`
+    // (`ensureTab()`) never sees `_currentTab === undefined` and respawns a fresh `about:blank`.
+    const nonBlanks = parsed.filter((t) => !t.isUntouchedBlank);
+    let restoredUrl = null;
+    if (nonBlanks.length > 0) {
+      const matched = pickBestTabMatch(parsed, targetToRestore);
+      const hasActiveNonBlank = parsed.some((t) => t.isCurrent && !t.isUntouchedBlank);
+      const selectTarget = matched || (!hasActiveNonBlank ? nonBlanks[nonBlanks.length - 1] : null);
+      if (selectTarget) {
+        await callSessionTool(session, 'browser_tabs', { action: 'select', index: selectTarget.index }, 10_000);
+        if (matched) restoredUrl = matched.url;
+      }
+
+      if (REUSE_INITIAL_BLANK && parsed.some((t) => t.isUntouchedBlank)) {
+        const blankIndices = parsed
+          .filter((t) => t.isUntouchedBlank)
+          .map((t) => t.index)
+          .sort((a, b) => b - a);
+        for (const bi of blankIndices) {
+          await callSessionTool(session, 'browser_tabs', { action: 'close', index: bi }, 8000);
+        }
+      }
+
+      if (selectTarget || (REUSE_INITIAL_BLANK && parsed.some((t) => t.isUntouchedBlank))) {
+        listRes = await callSessionTool(session, 'browser_tabs', { action: 'list' }, 15_000);
+        parsed = parseStructuredTabLines(listRes);
+      }
+    }
+
+    session.blankState = parsed.some((t) => !t.isUntouchedBlank) ? 'handled' : 'fresh';
+    session.diffTracker = new SnapshotDiffTracker();
+    updateSessionTabTracking(session, { allowClear: true });
+
+    return { listRes, parsed, reason, restoredUrl };
+  } catch (err) {
+    session.readyPromise = Promise.reject(err);
+    session.readyPromise.catch(() => {});
+    shutdownSession(session);
+    throw err;
+  }
+}
+
+function detectAutoResyncReason(session, toolName, toolArgs) {
+  if (!isResyncEnabled()) return null;
+  if (toolName === 'browser_tabs' && toolArgs?.action === 'resync') return null;
+  if (Date.now() < session.resyncCooldownUntil) return null;
+  if (session.trackedRealUrls.length === 0) return null;
+
+  const st = snapshotLiveTabsFromContext(session);
+  if (!st) return null;
+
+  if (st.realUrls.length === 0) {
+    return 'all_real_tabs_dropped';
+  }
+  if (
+    session.lastActiveRealUrl &&
+    st.realUrls.length < session.trackedRealUrls.length &&
+    !st.realUrls.includes(session.lastActiveRealUrl)
+  ) {
+    return 'active_tab_dropped';
+  }
+  return null;
+}
+
 /**
- * Full Initial `about:blank` Lifecycle Handler (Fixes Bug #6):
+ * Full Initial & Continuous `about:blank` Lifecycle Handler (Bug #6 + v2.0.2):
  * 1. `browser_navigate` on fresh session marks blank tab consumed.
  * 2. `browser_tabs(action="new", url=...)` when sole tab is `about:blank` rewrites to `browser_navigate(url)`.
  * 3. `browser_tabs(action="new")` WITHOUT `url` when sole tab is `about:blank` rewrites to `browser_tabs(action="select", index=0)`.
- * 4. When session already has >= 2 tabs (e.g. user dragged an existing tab into `✦ HKPC`) and tab 0 is still
- *    the untouched `[](about:blank)` placeholder, automatically closes tab 0 so blank tabs never linger!
+ * 4. Whenever >= 1 non-untouched-blank tab exists (even after `blankState === 'handled'`, e.g. post-detach
+ *    `ensureTab()` blank spawn or user dragging an active tab in), automatically closes untouched `[](about:blank)`
+ *    placeholder tabs and shifts `select`/`close` indices accordingly.
  */
 async function handleInitialBlankTab(session, toolName, toolArgs) {
-  if (!REUSE_INITIAL_BLANK || session.blankState === 'handled') {
+  if (!REUSE_INITIAL_BLANK) {
     return { toolName, toolArgs };
   }
 
-  if (toolName === 'browser_navigate') {
+  if (session.blankState === 'handled') {
+    const st = snapshotLiveTabsFromContext(session);
+    if (!st || st.realUrls.length === 0 || !st.urls.some((u) => isBlankUrl(u))) {
+      return { toolName, toolArgs };
+    }
+  } else if (toolName === 'browser_navigate') {
     session.blankState = 'handled';
     return { toolName, toolArgs };
   }
 
   const listRes = await callSessionTool(session, 'browser_tabs', { action: 'list' }, 15_000);
-  const tabLines = parseTabListLines(listRes);
-  if (tabLines.length === 0) {
+  const parsedTabs = parseStructuredTabLines(listRes);
+  if (parsedTabs.length === 0) {
     return { toolName, toolArgs };
   }
 
-  const firstIsUntouchedBlank = /^-\s+0:.*\[\]\(about:blank\)\s*$/i.test(tabLines[0]);
+  const firstIsUntouchedBlank = parsedTabs[0].index === 0 && parsedTabs[0].isUntouchedBlank;
 
-  if (tabLines.length === 1 && firstIsUntouchedBlank) {
+  if (session.blankState === 'fresh' && parsedTabs.length === 1 && firstIsUntouchedBlank) {
     if (toolName === 'browser_tabs' && toolArgs?.action === 'new' && !toolArgs.isolatedContext) {
       session.blankState = 'handled';
       if (typeof toolArgs.url === 'string' && toolArgs.url.trim().length > 0) {
@@ -1107,23 +1469,45 @@ async function handleInitialBlankTab(session, toolName, toolArgs) {
     return { toolName, toolArgs };
   }
 
-  // >= 2 tabs (e.g. user dragged an active page into the group!) and tab 0 is still untouched about:blank
-  if (tabLines.length >= 2 && firstIsUntouchedBlank) {
+  // >= 2 tabs and at least one real/titled tab exists alongside untouched `[](about:blank)` placeholder(s)
+  const hasNonBlankTab = parsedTabs.some((t) => !t.isUntouchedBlank);
+  if (parsedTabs.length >= 2 && hasNonBlankTab) {
     session.blankState = 'handled';
-    const closingTab0Explicitly =
-      toolName === 'browser_tabs' && toolArgs?.action === 'close' && toolArgs?.index === 0;
-    if (!closingTab0Explicitly) {
-      await callSessionTool(session, 'browser_tabs', { action: 'close', index: 0 }, 8000);
+    const explicitCloseIdx =
+      toolName === 'browser_tabs' && toolArgs?.action === 'close' && typeof toolArgs?.index === 'number'
+        ? toolArgs.index
+        : null;
+    const blankIndices = parsedTabs
+      .filter((t) => t.isUntouchedBlank && t.index !== explicitCloseIdx)
+      .map((t) => t.index)
+      .sort((a, b) => b - a);
+    if (blankIndices.length > 0) {
+      // If the currently active tab is one of the untouched blanks being removed, select a
+      // non-blank tab first so subsequent `ensureTab()` calls never respawn a new `about:blank`.
+      const currentIsBeingClosed = parsedTabs.some(
+        (t) => t.isCurrent && blankIndices.includes(t.index)
+      );
+      if (currentIsBeingClosed) {
+        const keepTab = parsedTabs.find((t) => !t.isUntouchedBlank);
+        if (keepTab) {
+          await callSessionTool(session, 'browser_tabs', { action: 'select', index: keepTab.index }, 8000);
+        }
+      }
+      for (const bi of blankIndices) {
+        await callSessionTool(session, 'browser_tabs', { action: 'close', index: bi }, 8000);
+      }
       if (
         toolName === 'browser_tabs' &&
         (toolArgs?.action === 'select' || toolArgs?.action === 'close') &&
-        typeof toolArgs?.index === 'number' &&
-        toolArgs.index > 0
+        typeof toolArgs?.index === 'number'
       ) {
-        return {
-          toolName,
-          toolArgs: { ...toolArgs, index: toolArgs.index - 1 },
-        };
+        const shift = blankIndices.filter((bi) => bi < toolArgs.index).length;
+        if (shift > 0) {
+          return {
+            toolName,
+            toolArgs: { ...toolArgs, index: toolArgs.index - shift },
+          };
+        }
       }
     }
     return { toolName, toolArgs };
@@ -1131,6 +1515,32 @@ async function handleInitialBlankTab(session, toolName, toolArgs) {
 
   session.blankState = 'handled';
   return { toolName, toolArgs };
+}
+
+async function scrubUntouchedBlanksFromTabListResponse(session, listRes) {
+  if (!REUSE_INITIAL_BLANK || !listRes?.result) return listRes;
+  const parsed = parseStructuredTabLines(listRes);
+  if (
+    parsed.length < 2 ||
+    !parsed.some((t) => !t.isUntouchedBlank) ||
+    !parsed.some((t) => t.isUntouchedBlank)
+  ) {
+    return listRes;
+  }
+  const blankIndices = parsed
+    .filter((t) => t.isUntouchedBlank)
+    .map((t) => t.index)
+    .sort((a, b) => b - a);
+  if (parsed.some((t) => t.isCurrent && blankIndices.includes(t.index))) {
+    const keepTab = parsed.find((t) => !t.isUntouchedBlank);
+    if (keepTab) {
+      await callSessionTool(session, 'browser_tabs', { action: 'select', index: keepTab.index }, 8000);
+    }
+  }
+  for (const bi of blankIndices) {
+    await callSessionTool(session, 'browser_tabs', { action: 'close', index: bi }, 8000);
+  }
+  return await callSessionTool(session, 'browser_tabs', { action: 'list' }, 10_000);
 }
 
 function isAutoSnapshotInOutputDir(candidatePath) {
@@ -1230,7 +1640,11 @@ function stripExtraSnapshotArgs(toolName, toolArgs) {
 }
 
 async function executeSingleToolOnSession(session, toolName, rawToolArgs, opts = {}) {
-  const { isIntermediateBatchStep = false, cursorMs = CURSOR_DURATION_MS } = opts;
+  const {
+    isIntermediateBatchStep = false,
+    cursorMs = CURSOR_DURATION_MS,
+    skipHiddenTabCheck = false,
+  } = opts;
   let mutatedCtx = null;
   let savedSettle;
   let savedSnapMode;
@@ -1247,7 +1661,65 @@ async function executeSingleToolOnSession(session, toolName, rawToolArgs, opts =
     }
   };
 
+  const restoreIntermediateFastMode = () => {
+    if (mutatedCtx?.config) {
+      if (mutatedCtx.config.timeouts && savedSettle !== undefined) {
+        mutatedCtx.config.timeouts.settle = savedSettle;
+      }
+      if (mutatedCtx.config.snapshot && savedSnapMode !== undefined) {
+        mutatedCtx.config.snapshot.mode = savedSnapMode;
+      }
+    }
+    mutatedCtx = null;
+    savedSettle = undefined;
+    savedSnapMode = undefined;
+  };
+
   try {
+    if (toolName === 'browser_tabs' && rawToolArgs?.action === 'resync') {
+      if (!isResyncEnabled()) {
+        return {
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: `### Tab Group Resync Skipped ("${session.groupTitle}")\nSession is running in isolated mode; resync applies to live Chrome extension or CDP-attached sessions.`,
+              },
+            ],
+          },
+        };
+      }
+      const { listRes, parsed, restoredUrl } = await resyncSession(session, {
+        reason: 'explicit',
+      });
+      const tabText = (listRes?.result?.content || []).map((c) => c?.text || '').join('\n').trim();
+      const onlyBlank = parsed.length === 0 || parsed.every((t) => t.isUntouchedBlank);
+      const statusLine = restoredUrl
+        ? `Restored active tab: ${restoredUrl}`
+        : onlyBlank
+          ? 'Only an untouched about:blank tab is currently attached. If Chrome shows a duplicate grey group with the same title or an unattached tab missing the green ✓ badge, drag it out and back into the blue group once.'
+          : 'Re-attached available tabs in the group.';
+      return {
+        result: {
+          content: [
+            {
+              type: 'text',
+              text: `### Tab Group Resynced ("${session.groupTitle}")\n${statusLine}\n\n${tabText}`.trim(),
+            },
+          ],
+        },
+      };
+    }
+
+    const resyncReason = detectAutoResyncReason(session, toolName, rawToolArgs || {});
+    if (resyncReason) {
+      restoreIntermediateFastMode();
+      await resyncSession(session, {
+        preferredUrl: session.lastActiveRealUrl,
+        reason: resyncReason,
+      });
+    }
+
     applyIntermediateFastMode();
 
     const { toolName: effName, toolArgs: effArgsRaw } = await handleInitialBlankTab(
@@ -1261,31 +1733,69 @@ async function executeSingleToolOnSession(session, toolName, rawToolArgs, opts =
 
     const effArgs = stripExtraSnapshotArgs(effName, effArgsRaw);
 
+    if (effName === 'browser_tabs' && effArgs?.action === 'close') {
+      recordExplicitTabCloseIntent(session, effArgs);
+    }
+
+    if (!skipHiddenTabCheck) {
+      await ensureActiveTabVisibleForRaf(session, effName);
+    }
+
     if (CURSOR_ENABLED && effName === 'browser_take_screenshot') {
       await runDirectCursor(session, { op: 'hide', ms: 0 });
       try {
-        return await callSessionTool(session, effName, effArgs);
+        const shotRes = await callSessionTool(session, effName, effArgs);
+        if (!shotRes.error && !shotRes.result?.isError) {
+          updateSessionTabTracking(session);
+        }
+        return shotRes;
       } finally {
         await runDirectCursor(session, { op: 'show', ms: 0 });
       }
     }
 
     await runPreToolCursor(session, effName, effArgs, cursorMs);
-    const rpcRes = await callSessionTool(session, effName, effArgs);
+    let rpcRes = await callSessionTool(session, effName, effArgs);
+
+    const errText =
+      rpcRes.error?.message ||
+      (rpcRes.result?.content || []).map((c) => c?.text || '').join('\n');
+    if (
+      (rpcRes.error || rpcRes.result?.isError) &&
+      isResyncEnabled() &&
+      Date.now() >= session.resyncCooldownUntil &&
+      session.trackedRealUrls.length > 0 &&
+      !(effName === 'browser_tabs' && effArgs?.action === 'close') &&
+      /Target page, context or browser has been closed|No open pages available/i.test(errText)
+    ) {
+      restoreIntermediateFastMode();
+      await resyncSession(session, {
+        preferredUrl: session.lastActiveRealUrl,
+        reason: 'mid_call_target_closed',
+      });
+      applyIntermediateFastMode();
+      rpcRes = await callSessionTool(session, effName, effArgs);
+    }
+
+    if (
+      effName === 'browser_tabs' &&
+      effArgs?.action === 'list' &&
+      !rpcRes.error &&
+      !rpcRes.result?.isError
+    ) {
+      rpcRes = await scrubUntouchedBlanksFromTabListResponse(session, rpcRes);
+    }
+
+    if (!rpcRes.error && !rpcRes.result?.isError) {
+      updateSessionTabTracking(session);
+    }
 
     if (isIntermediateBatchStep) {
       return rpcRes;
     }
     return slimToolCallResponse(session, effName, rawToolArgs, rpcRes);
   } finally {
-    if (mutatedCtx?.config) {
-      if (mutatedCtx.config.timeouts && savedSettle !== undefined) {
-        mutatedCtx.config.timeouts.settle = savedSettle;
-      }
-      if (mutatedCtx.config.snapshot && savedSnapMode !== undefined) {
-        mutatedCtx.config.snapshot.mode = savedSnapMode;
-      }
-    }
+    restoreIntermediateFastMode();
   }
 }
 
@@ -1326,17 +1836,29 @@ async function executeBatchOnSession(session, batchArgs) {
   const summaries = [];
   let lastRpcRes = null;
 
+  let batchTabActivated = false;
   for (let i = 0; i < actions.length; i++) {
     const step = actions[i];
     const isLast = i === actions.length - 1;
     // Intermediate steps skip snapshots & settle; if wantFinalSnapshot is true, we take a dedicated
     // clean snapshot right after the last step (or let the last step return its own if it IS browser_snapshot)
     const isIntermediate = !isLast || (wantFinalSnapshot && step.tool !== 'browser_snapshot');
+    const isTabChangingStep = step.tool === 'browser_tabs' || step.tool === 'browser_navigate';
+    const isRafStep = RAF_SENSITIVE_TOOLS.has(step.tool);
+    // Check hidden-tab visibility once before the first rAF-sensitive step (and re-check only
+    // after a tab-switching/navigation step) so fast multi-step batches incur zero redundant CDP calls.
+    const skipHiddenTabCheck = isRafStep && batchTabActivated;
 
     const rpcRes = await executeSingleToolOnSession(session, step.tool, step.arguments || {}, {
       isIntermediateBatchStep: isIntermediate,
       cursorMs: CURSOR_BATCH_MS,
+      skipHiddenTabCheck,
     });
+    if (isTabChangingStep) {
+      batchTabActivated = false;
+    } else if (isRafStep) {
+      batchTabActivated = true;
+    }
     lastRpcRes = rpcRes;
 
     if (rpcRes.error || rpcRes.result?.isError) {

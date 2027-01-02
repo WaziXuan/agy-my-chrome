@@ -1,4 +1,4 @@
-# Idempotent cross-PC installer for the Antigravity "my-chrome" Playwright plugin (v2.0.1)
+# Idempotent cross-PC installer for the Antigravity "my-chrome" Playwright plugin (v2.0.2)
 # Tested across multi-PC Windows environments (Windows PowerShell 5.1+ and PowerShell 7+).
 # 1. Syncs plugin/ into ~/.gemini/config/plugins/my-chrome and removes any stale files/dirs
 # 2. Safely migrates any legacy standalone "my-chrome" entry out of ~/.gemini/config/mcp_config.json
